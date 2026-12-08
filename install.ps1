@@ -12,10 +12,13 @@
 # -NoPathUpdate leaves your PATH as it is. Highlevel is not tested on Windows
 # yet: under WSL, install.sh installs the Linux binary, which is.
 
+# Run with `irm | iex`, this script runs in your own session. Its options
+# are named so as not to touch your variables (-Version is $HighlevelVersion),
+# and it takes them, and its function, away when it ends.
 param(
-    [string] $Version = $env:HIGHLEVEL_VERSION,
-    [string] $Dir = $env:HIGHLEVEL_INSTALL_DIR,
-    [switch] $NoPathUpdate
+    [Alias('Version')] [string] $HighlevelVersion = $env:HIGHLEVEL_VERSION,
+    [Alias('Dir')] [string] $HighlevelDir = $env:HIGHLEVEL_INSTALL_DIR,
+    [Alias('NoPathUpdate')] [switch] $HighlevelNoPathUpdate
 )
 
 function Install-Highlevel {
@@ -130,4 +133,9 @@ function Install-Highlevel {
 }
 
 # Everything runs from here, so that a download cut short runs nothing.
-Install-Highlevel -Version $Version -Dir $Dir -NoPathUpdate:$NoPathUpdate.IsPresent
+try {
+    Install-Highlevel -Version $HighlevelVersion -Dir $HighlevelDir -NoPathUpdate:$HighlevelNoPathUpdate.IsPresent
+} finally {
+    Remove-Item -Path Function:\Install-Highlevel -ErrorAction SilentlyContinue
+    Remove-Variable -Name HighlevelVersion, HighlevelDir, HighlevelNoPathUpdate -ErrorAction SilentlyContinue
+}

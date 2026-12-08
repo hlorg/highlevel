@@ -1,0 +1,89 @@
+# The install scripts on this commit install a published release from the
+# releases page on GitHub, on Linux (x86_64 and arm64), macOS and Windows: by
+# its tag and as the latest, and the binary each puts in place says its
+# version. The release workflow runs this on each release it publishes. It
+# also runs when the install scripts change, with the latest release.
+name: Install the release
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: The release to install, such as v0.1.0.
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release to install, such as v0.1.0 (default, the latest)
+        type: string
+        required: false
+  push:
+    branches: [main]
+    paths:
+      - install.sh
+      - install.ps1
+      - .github/workflows/release-install.yml
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Install on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, os: ubuntu-latest }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+          - { name: macOS, os: macos-latest }
+          - { name: Windows, os: windows-latest }
+    steps:
+      - uses: actions/checkout@v5
+      - name: The release, and the latest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          tag=${TAG:-$latest}
+          echo "Installing $tag, and the latest release, $latest."
+          {
+            echo "TAG=$tag"
+            echo "VERSION=${tag#v}"
+            echo "LATEST_VERSION=${latest#v}"
+          } >> "$GITHUB_ENV"
+
+      - name: "install.sh: the release by its tag, and the latest as the README gives it"
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          sh install.sh --version "$TAG" --dir "$RUNNER_TEMP/named"
+          test "$("$RUNNER_TEMP/named/highlevel" --version)" = "highlevel $VERSION"
+          sh -s -- --dir "$RUNNER_TEMP/latest" < install.sh
+          test "$("$RUNNER_TEMP/latest/highlevel" --version)" = "highlevel $LATEST_VERSION"
+
+      - name: "install.ps1 in PowerShell 7: the release by its tag, and the latest as the README gives it (irm | iex)"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP 'named'
+          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $env:TAG -Dir $folder -NoPathUpdate
+          $installed = & (Join-Path $folder 'highlevel.exe') --version
+          if ($installed -ne "highlevel $env:VERSION") { throw "Installed: $installed" }
+          $env:HIGHLEVEL_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'latest'
+          Get-Content -Raw .\install.ps1 | Invoke-Expression
+          $installed = highlevel --version
+          if ($installed -ne "highlevel $env:LATEST_VERSION") { throw "Installed: $installed" }
+      - name: "install.ps1 in Windows PowerShell 5.1: the latest as the README gives it (irm | iex)"
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:HIGHLEVEL_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'latest51'
+          Get-Content -Raw .\install.ps1 | Invoke-Expression
+          $installed = highlevel --version
+          if ($installed -ne "highlevel $env:LATEST_VERSION") { throw "Installed: $installed" }

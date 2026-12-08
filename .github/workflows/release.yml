@@ -154,45 +154,10 @@ jobs:
           [ -s notes.md ] || echo "Highlevel $version." > notes.md
           gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Highlevel $version" --notes-file notes.md
 
-  # The release as people install it: each install script, on each system,
-  # takes the release by its tag and as the latest, and the binary it puts
-  # in place says this version.
+  # The release as people install it, with each install script on each system.
   install:
-    name: Install on ${{ matrix.name }}
+    name: Install
     needs: [check, release]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: Linux x86_64, os: ubuntu-latest }
-          - { name: Linux arm64, os: ubuntu-24.04-arm }
-          - { name: macOS, os: macos-latest }
-          - { name: Windows, os: windows-latest }
-    env:
-      TAG: ${{ needs.check.outputs.tag }}
-    steps:
-      - uses: actions/checkout@v5
-      - name: install.sh, the release by its tag and as the latest
-        if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          version="${TAG#v}"
-          sh install.sh --version "$TAG" --dir "$RUNNER_TEMP/named"
-          test "$("$RUNNER_TEMP/named/highlevel" --version)" = "highlevel $version"
-          sh -s -- --dir "$RUNNER_TEMP/latest" < install.sh
-          test "$("$RUNNER_TEMP/latest/highlevel" --version)" = "highlevel $version"
-      - name: install.ps1, the release by its tag and as the latest
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $version = $env:TAG.TrimStart('v')
-          $dir = Join-Path $env:RUNNER_TEMP 'named'
-          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $env:TAG -Dir $dir -NoPathUpdate
-          $installed = & (Join-Path $dir 'highlevel.exe') --version
-          if ($installed -ne "highlevel $version") { throw "Installed: $installed" }
-          $env:HIGHLEVEL_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'latest'
-          Get-Content -Raw .\install.ps1 | Invoke-Expression
-          $installed = highlevel --version
-          if ($installed -ne "highlevel $version") { throw "Installed: $installed" }
+    uses: ./.github/workflows/release-install.yml
+    with:
+      tag: ${{ needs.check.outputs.tag }}

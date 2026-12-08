@@ -1,7 +1,7 @@
 # The install scripts on Linux (x86_64 and arm64), macOS and Windows: each
 # installs this commit's binary, packaged as a release packages it, from a
-# stand-in for the releases page. After each release, the release workflow
-# installs the release itself the same way.
+# stand-in for the releases page. release-install.yml installs a published
+# release the same way, from the releases page itself.
 name: Install
 
 on:
@@ -137,20 +137,35 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $dir = Join-Path $env:RUNNER_TEMP 'latest'
-          $env:HIGHLEVEL_INSTALL_DIR = $dir
+          $folder = Join-Path $env:RUNNER_TEMP 'latest'
+          $env:HIGHLEVEL_INSTALL_DIR = $folder
+          # The session's own variables, which the script must leave alone.
+          $Version = 'mine'; $Dir = 'mine'; $NoPathUpdate = 'mine'
           Get-Content -Raw .\install.ps1 | Invoke-Expression
-          $installed = & (Join-Path $dir 'highlevel.exe') --version
+          if ("$Version $Dir $NoPathUpdate" -ne 'mine mine mine') { throw "The session's variables were changed: $Version $Dir $NoPathUpdate" }
+          if (Get-Command Install-Highlevel -ErrorAction SilentlyContinue) { throw 'Install-Highlevel was left in the session.' }
+          if (Get-Variable HighlevelVersion -ErrorAction SilentlyContinue) { throw '$HighlevelVersion was left in the session.' }
+          $installed = & (Join-Path $folder 'highlevel.exe') --version
           if ($installed -ne "highlevel $env:VERSION") { throw "Installed: $installed" }
           # Its folder is on the user's PATH, and this session finds it already.
           $userPath = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
-          if ($userPath -notcontains $dir) { throw "Not on the user's PATH: $userPath" }
-          if ((Get-Command highlevel).Source -ne (Join-Path $dir 'highlevel.exe')) { throw "This session finds $((Get-Command highlevel).Source)" }
-      - name: "install.ps1 in Windows PowerShell 5.1: the latest release, a release named, then again over it, PATH left alone"
+          if ($userPath -notcontains $folder) { throw "Not on the user's PATH: $userPath" }
+          if ((Get-Command highlevel).Source -ne (Join-Path $folder 'highlevel.exe')) { throw "This session finds $((Get-Command highlevel).Source)" }
+      - name: "install.ps1 in Windows PowerShell 5.1: irm | iex, the latest release, a release named, then again over it, PATH left alone"
         if: runner.os == 'Windows'
         shell: powershell
         run: |
           $before = [Environment]::GetEnvironmentVariable('Path', 'User')
+          # As the README gives it, into the folder the step before put on the user's PATH.
+          $env:HIGHLEVEL_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'latest'
+          $Version = 'mine'; $Dir = 'mine'; $NoPathUpdate = 'mine'
+          Get-Content -Raw .\install.ps1 | Invoke-Expression
+          if ("$Version $Dir $NoPathUpdate" -ne 'mine mine mine') { throw "The session's variables were changed: $Version $Dir $NoPathUpdate" }
+          if (Get-Command Install-Highlevel -ErrorAction SilentlyContinue) { throw 'Install-Highlevel was left in the session.' }
+          if (Get-Variable HighlevelVersion -ErrorAction SilentlyContinue) { throw '$HighlevelVersion was left in the session.' }
+          $installed = & (Join-Path $env:HIGHLEVEL_INSTALL_DIR 'highlevel.exe') --version
+          if ($installed -ne "highlevel $env:VERSION") { throw "Installed: $installed" }
+          Remove-Item Env:\HIGHLEVEL_INSTALL_DIR
           $dir = Join-Path $env:RUNNER_TEMP 'latest51'
           & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Dir $dir -NoPathUpdate
           $installed = & (Join-Path $dir 'highlevel.exe') --version
