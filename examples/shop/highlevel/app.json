@@ -1,0 +1,18 @@
+{
+  "kind": "app",
+  "name": "shop",
+  "highlevel": "0.1",
+  "targets": ["php"],
+  "timezone": "UTC",
+  "connections": {"analytics": "sqlite", "default": "sqlite"},
+  "primitives": {
+    "mail": "log",
+    "queue": "database",
+    "scheduler": "cron",
+    "search": "meilisearch",
+    "storage": "local"
+  },
+  "apis": [
+    {"version": "v1", "auth": "token", "register": true}
+  ]
+}

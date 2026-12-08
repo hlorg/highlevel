@@ -1,0 +1,202 @@
+# Starting an app: `new`, `init`, `doctor`, `target`
+
+These commands make the app the code is generated into, add Highlevel to an app, and say what the app still needs. For a walk through all of it, see the [tutorial](tutorial.md). For Go and Rust, see [the same app in Go or Rust](go-and-rust.md).
+
+- [`highlevel new`](#new): a new app from its language's starter kit.
+- [`highlevel init`](#init): add a `highlevel/` folder to an app you have.
+- [`highlevel doctor`](#doctor): what the app still needs around its generated code.
+- [`highlevel target`](#target): the languages the app is generated in.
+
+## `new`
+
+```
+highlevel new <name> [--lang php|go|rust] [--from <path>] [--no-pages] [--bare] [--admin <email>]
+```
+
+```console
+$ highlevel new shop
+==> composer create-project --no-interaction --stability=dev laravel/react-starter-kit shop
+…
+```
+
+Makes an app from its language's starter kit and ends with it ready to run: the kit, its packages, a `highlevel/` folder, the pages, the generated code, the app key, the database and the built pages. Each step prints its command, then that command's output as it runs.
+
+The app is made as each kit's README makes it:
+
+| Language | The app |
+| --- | --- |
+| `php` (default) | `composer create-project --no-interaction --stability=dev laravel/react-starter-kit <name>`, which is what `laravel new --react` runs |
+| `go` | `laravel new <name> --go` |
+| `rust` | `laravel new <name> --rust` |
+
+Then the UI SDK's files go over it, with `npx --yes shadcn add shadcn/laravel-starter-kits/<kit> --yes --overwrite`. Then `new` runs, in order:
+
+1. `npm install`;
+2. `highlevel init`, then `highlevel add api v1` and `highlevel add ui`;
+3. what the entries ask of the app around the code, each only where it is not done yet:
+   - PHP: Laravel Sanctum, with `php artisan install:api --without-migration-prompt --no-interaction`, as the API uses token auth; then the `HasApiTokens` trait on `app/Models/User.php`, with its import, where the file is as the kit has it;
+   - Go and Rust: the database line in `.env`, where the app's default connection is SQLite and the line is missing or still the kit's: `DATABASE_URL=sqlite:database/database.sqlite` for Go, `DB_CONNECTION=sqlite` and `DATABASE_URL=sqlite://database/database.sqlite?mode=rwc` for Rust;
+4. `highlevel apply`;
+5. the app key and the migrations, in the app's language (`go mod tidy` first for Go);
+6. `npm run build`;
+7. where the entries' policies name roles, the app's first admin, with `highlevel:user`.
+
+Each step in 3 prints what it changed, or why it changed nothing:
+
+```console
+==> php artisan install:api --without-migration-prompt --no-interaction
+…
+==> add HasApiTokens to app/Models/User.php
+    use Laravel\Sanctum\HasApiTokens;
+    use HasApiTokens, HasFactory, Notifiable, PasskeyAuthenticatable, TwoFactorAuthenticatable;
+```
+
+`doctor` then finds them done. The `apply` in step 4 does not ask for them in its "Next:" lines, nor for the commands `new` runs after it, such as `go mod tidy` and `npm run build`.
+
+Go and Rust need the Laravel CLI (`curl -fsSL https://laravel.com/install.sh | sh`). PHP needs pnpm (`npm install -g pnpm`): the starter kit has pnpm's files, so its `shadcn add` installs packages with pnpm. `new` says so before it makes anything, and so it does for any other program a step needs.
+
+| Option | Meaning |
+| --- | --- |
+| `--lang <php\|go\|rust>` | The app's language. Default: php, or the language of the kit given with `--from`. |
+| `--from <path>` | Make the app from a copy of a starter kit on this machine, such as a fork or a copy to work offline, instead of downloading one. |
+| `--no-pages` | Leave the pages off: the API alone. |
+| `--bare` | Create only the folder and its `highlevel/`, and make no app around them. |
+| `--admin <email>` | The email of the app's first admin, made last (where the policies name no role, a user with none, to sign in as). Left out, it is asked for at a terminal where the policies name roles. |
+
+**From a copy of the kit.** With `--from`, the kit is copied instead of downloaded, without its `node_modules`, `vendor`, `target`, `.git` and `.env`. It is then made as `create-project` would make it: `composer install` and the kit's scripts for PHP, and `.env` from `.env.example` for Go and Rust. A kit of another language than `--lang` is refused before anything is made:
+
+```console
+$ highlevel new other --lang go --from kits/php-react
+error: kits/php-react holds the php-react kit, a php app, not a go one. Leave out --lang, or give a copy of the go-react kit.
+```
+
+**Around entries you already have.** Given a folder that holds only a `highlevel/` folder, as `new --bare` and the console's wizard leave it, `new` makes the app around those entries. It sets them aside while the kit is made, puts them back, skips `init`, and applies them. The language is the first of the entries' `targets`. If the kit cannot be made, the entries are put back as they were. A `--lang`, or a kit given with `--from`, in another language than the entries' is refused with the commands that change their target:
+
+```console
+$ highlevel new api2 --from kits/go-react
+error: kits/go-react holds the go-react kit, a go app, but the entries in ./api2 are generated in php first (`targets` in highlevel/app.json). To make a go app around them, make go their target first, with `highlevel target add go` and `highlevel target remove php` in ./api2; or give a copy of the php-react kit. Nothing was made.
+```
+
+The folder may also hold the code a first `apply --no-app` wrote there, with no app to run it. `new` knows each file it wrote from `highlevel/state/files.json`, or from the header that says a file is generated, and sets those aside too. Once the kit is made it lets them go, with `highlevel/state/`, which describes them, and the `apply` that follows writes the code again, into the app. A file it did not write, or one changed since it wrote it, stays where it is, and `new` refuses, naming it:
+
+```console
+$ highlevel new shop
+error: ./shop holds Highlevel's entries and, beside them, files Highlevel did not write or that were changed since it wrote them:
+  models/order.go   (changed since Highlevel wrote it)
+  notes.txt   (not written by Highlevel)
+`new` makes the app around the entries only where nothing else would be lost. Move these out of ./shop, or delete them, and run `highlevel new shop` again. Nothing was made.
+```
+
+**The first admin.** Where the entries' policies name roles, as entries from the console's wizard may, `new` makes the first admin last, with the app's own [`highlevel:user`](users-and-roles.md#highleveluser), and ends with where to sign in, the email and the password made at random, shown this once. The email is `--admin`'s, or asked for at a terminal before the first step; without one, `new` ends with the command that makes the admin. In Go and Rust, whose pages have no sign-up, an app with no roles ends with the command that makes a user to sign in as. [Users and roles](users-and-roles.md) says how users sign in and are given a role in each language.
+
+**When a step fails.** The folder stays as far as it got, with a note of the steps done. Fix the cause and run the same `highlevel new <name>` again: it carries on from the step that failed, as it was begun. A `--lang`, `--from` or `--no-pages` that would make another app is refused then, not dropped:
+
+```console
+$ highlevel new shop --lang go
+error: ./shop was begun as a php app, and `highlevel new` carries on as it was begun, so it cannot take --lang go now. Run `highlevel new shop` to carry on, or remove ./shop to start again. Nothing was changed.
+```
+
+If making the kit itself fails, the folder is removed again. A folder that is there already, and was not left by `new`, is refused with what to do instead:
+
+```console
+$ highlevel new shop
+error: ./shop already exists. It is a Highlevel app already: `cd ./shop && highlevel doctor` says what it still needs.
+```
+
+`new` changes no file of yours beyond what the kit's own commands, the steps above and `apply` write. A step that finds a file other than the kit had it leaves it as it is: a `User.php` already changed, or a database line in `.env` you set. What is left for you, such as a server database's address in `.env`, is listed at the end with the exact line, together with the command that starts the app and its address. `highlevel doctor` lists it again later.
+
+## `init`
+
+```
+highlevel init [--name <name>] [--lang php|go|rust]
+```
+
+```console
+$ highlevel init
+Created highlevel/ in .
+  highlevel/app.json         the app, its targets, connections and primitives, pinned to Highlevel 0.1
+  highlevel/skills/spec.md   the entry reference, for people and agents
+  highlevel/.gitignore       keeps highlevel/.cache/ out of version control
+
+Found the php-react kit here, so the app is generated in php.
+…
+```
+
+Adds a `highlevel/` folder to the app in the current folder: the app entry in `app.json` (its name, targets, database connections and primitives, the infrastructure services it uses, such as the queue, mail and storage), the entry reference in `skills/spec.md`, and a `.gitignore` that keeps `highlevel/.cache/` out of version control. It finds the kit in the folder (php-react, go-react or rust-react) and generates the app in that kit's language. It ends with the commands to run next.
+
+- `--name <name>`: the app name. Default: the folder name.
+- `--lang <php|go|rust>`: the language to generate. Default: the kit's, or php.
+
+In a folder with no app, it says how to make one around the entries: `highlevel new <folder>`, run in the folder above, when the folder holds nothing else; otherwise, copy `highlevel/` into an empty folder first. In a folder that already has `highlevel/app.json`, it refuses.
+
+## `doctor`
+
+```
+highlevel doctor [--lang php|go|rust]
+```
+
+Says what the app still needs around its generated code, per language, and changes nothing. Each item is done (`✓`), still to do (`✗`, with the exact command or line), or not checked (`?`, with why). Here, in an app made from the kit before its packages were installed:
+
+```console
+$ highlevel doctor
+Highlevel 0.1.0; pinned: Highlevel 0.1 (`highlevel` in highlevel/app.json).
+
+shop (php)
+  ✓ A Laravel app in this folder: the php-react kit
+  ✓ PHP 8.3 or later: 8.3.6
+  ✓ Composer: 2.8.12
+  ✓ Node.js: v22.23.5
+  ✗ Composer's packages (vendor/)
+      Run `composer install`.
+  ✗ The app's settings file, .env
+      Run `cp .env.example .env`, then `php artisan key:generate` to give it its key.
+  ✗ Laravel Sanctum, which issues the API's tokens
+      Run `php artisan install:api` to add Laravel Sanctum: the API uses token auth.
+  ✗ The HasApiTokens trait on App\Models\User
+      In app/Models/User.php, add `use Laravel\Sanctum\HasApiTokens;` with the other imports, and make the class's `use HasFactory, Notifiable, PasskeyAuthenticatable, TwoFactorAuthenticatable;` read `use HasApiTokens, HasFactory, Notifiable, PasskeyAuthenticatable, TwoFactorAuthenticatable;`.
+  ✗ Node's packages (node_modules/)
+      Run `npm install`.
+  ? The database, migrated
+      Not checked until Composer's packages are installed.
+
+5 steps to do. Run `highlevel doctor` again once they are done.
+```
+
+It begins with this Highlevel's version and the one the project is pinned to (see [the pin](change.md#upgrade)). What it checks:
+
+- **The app the code runs in**: the language's kit in this folder, with its UI SDK when the app has pages.
+- **The toolchain**: PHP and Composer for the version `composer.json` asks; Go 1.27 or later; the Rust toolchain that `rust-toolchain.toml` pins; Node.js. In a folder with no PHP app yet, also pnpm, which `highlevel new` needs for the PHP kit.
+- **PHP**: the packages (`composer install`), `.env` and its key, Laravel Sanctum (`php artisan install:api`), and `HasApiTokens` on the User model, with the line to change as it reads in your file. When a model is searched, Laravel Scout and Meilisearch with their `.env` settings; and each further database connection's settings.
+- **Go and Rust**: `.env` and its key, and `DATABASE_URL` for the app's default connection and for each further connection. For Go, also whether `go.mod` lists what the generated code imports (`go mod tidy`).
+- **Everywhere**: Node's packages, the built pages, and whether the database is migrated.
+
+With `--lang` and a language the app is not generated in, it says so, and that `highlevel target add <lang>` adds it, rather than checking an app of that language. It works before the first `apply`, and in a folder without `highlevel/`: in an app, it says to run `highlevel init`; in a folder with no app either, to run `highlevel new <name>`, which makes both in a folder of its own. It exits with 1 while something is still to do. When all it could check is done and some steps are marked `?`, it ends "Everything Highlevel could check is in place" and counts them. Whether the database is migrated is asked of the app itself, by `php artisan migrate:status`, `go run . migrate:status` or `cargo run -- migrate:status`, once the steps it needs are done. Go and Rust build the app before they answer: one that has not answered in a minute, as a first build takes longer, is stopped and marked `?`. `apply` lists each step once, the first time it is needed, and points to `doctor` for the rest. With `--json` the answer holds each language's `items`, each with its `key`, `what`, `state` (`done`, `todo` or `unknown`) and `fix`.
+
+The other commands that need a project, such as `status`, `plan` and `check`, say the same where there is none, and exit with 1:
+
+```console
+$ highlevel status
+error: no highlevel/ folder found here or in any parent folder. This folder holds no app either. Run `highlevel new <name>`: it makes ./<name>, an app from the php-react kit with its entries. To add them to an app you have, run `highlevel init` in its folder instead.
+```
+
+## `target`
+
+```
+highlevel target add|remove <lang>
+```
+
+```console
+$ highlevel target add go
+Added the target go
+  highlevel/app.json
+Note: Generate it with `highlevel apply --lang go`; `highlevel doctor --lang go` says what the go app needs around the code first.
+```
+
+Generates the app in another language too, or stops generating it in one. `target add go` adds Go to the app's `targets` in `app.json`; `highlevel apply --lang go` then writes the Go code. The first target is the language `apply` writes when `--lang` is left out. The last target cannot be removed:
+
+```console
+$ highlevel target remove php
+error: php is the app's only target. Add another first: `highlevel target add <lang>`.
+```
+
+The code of each language is written into an app of that language, so a second language usually lives in a folder of its own. See [the same app in Go or Rust](go-and-rust.md).

@@ -1,0 +1,1188 @@
+// Drives the console in a real browser: the wizard from an empty folder, then
+// the storyboards of the example app. Needs Node with Playwright and Chromium.
+//
+//   node tests/console/walk.js            (the binary is target/debug/highlevel)
+//   SHOTS=/some/folder node tests/console/walk.js    also saves screenshots
+'use strict';
+
+const { chromium } = require('playwright');
+const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const repo = path.resolve(__dirname, '..', '..');
+const bin = process.env.HIGHLEVEL || path.join(repo, 'target', 'debug', 'highlevel');
+const shots = process.env.SHOTS;
+const started = [];
+
+function check(what, ok) {
+  if (!ok) throw new Error('not so: ' + what);
+  console.log('  ok  ' + what);
+}
+
+/// Start `highlevel console` in a folder and give back its address.
+function consoleIn(dir, env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, ['console', '--port', '0'], { cwd: dir, env: { ...process.env, ...(env || {}) } });
+    started.push(child);
+    let said = '';
+    child.stdout.on('data', (data) => {
+      said += data;
+      const found = said.match(/http:\/\/\S+/);
+      if (found) resolve(found[0]);
+    });
+    child.on('exit', () => reject(new Error('the console stopped: ' + said)));
+  });
+}
+
+/// Start `highlevel dev` in a folder and give back its console's address,
+/// and what it has said so far.
+function devIn(dir, env) {
+  return new Promise((resolve, reject) => {
+    const args = ['dev', '--port', '18765', '--console-port', '0', '--no-queue', '--no-schedule'];
+    const child = spawn(bin, args, { cwd: dir, env: { ...process.env, ...(env || {}) } });
+    started.push(child);
+    let said = '';
+    child.stderr.on('data', (data) => { said += data; });
+    child.stdout.on('data', (data) => {
+      said += data;
+      const found = said.match(/Console\s+(http:\/\/\S+)/);
+      // Stopped as Ctrl-C stops it, which stops what it started too.
+      const stop = () => new Promise((done) => { child.once('exit', done); child.kill('SIGINT'); });
+      if (found) resolve({ url: found[1], said: () => said, stop });
+    });
+    child.on('exit', () => reject(new Error('dev stopped: ' + said)));
+  });
+}
+
+const entry = (dir, file) => JSON.parse(fs.readFileSync(path.join(dir, 'highlevel', file), 'utf8'));
+const has = (dir, file) => fs.existsSync(path.join(dir, 'highlevel', file));
+
+async function main() {
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), 'highlevel-console-'));
+  const empty = path.join(work, 'bookshop');
+  const shop = path.join(work, 'shop');
+  fs.mkdirSync(empty);
+  fs.cpSync(path.join(repo, 'examples', 'shop'), shop, { recursive: true });
+  // The folder stands for a Laravel app: a first apply writes code only into one.
+  fs.writeFileSync(path.join(shop, 'artisan'), '');
+
+  // A stand-in for Claude Code: signed in, and it answers one request by
+  // calling Highlevel's tools over MCP, as the real one does.
+  const fake = path.join(work, 'claude');
+  fs.writeFileSync(fake, fs.readFileSync(path.join(__dirname, 'fake-claude.js'), 'utf8'), { mode: 0o755 });
+
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: shots ? 2 : 1 });
+  global.failedPage = page;
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  page.on('pageerror', (e) => errors.push(e.message));
+  // The console asks in a dialog of its own; the browser's is never used.
+  page.on('dialog', (d) => { errors.push('the browser’s own dialog: ' + d.message()); d.accept(); });
+  const shot = async (name) => { if (shots) await page.screenshot({ path: path.join(shots, name + '.png') }); };
+  const press = (label) => page.click('button:has-text("' + label + '")');
+  const labelled = (label) => '.drawer .field:has(.field-label:text-is("' + label + '"))';
+  const settled = () => page.waitForFunction(() => !document.body.classList.contains('busy'));
+
+  console.log('The wizard, from an empty folder');
+  await page.goto(await consoleIn(empty));
+  await page.waitForSelector('.wizard');
+  await shot('wizard-1-app');
+  check('the wizard asks which language the app is for', (await page.locator('.choice input[name=lang]').count()) === 3 && await page.isChecked('.choice:has-text("PHP") input'));
+  await page.fill('.wizard-card input[type=text]', 'Book Shop');
+  await press('Continue');
+  check('a name that is not lowercase is refused', await page.isVisible('.refused'));
+  await page.fill('.wizard-card input[type=text]', 'bookshop');
+  await page.check('.choice:has-text("Go") input');
+  check('and says the folder is not that app yet', (await page.innerText('.where')).includes('not a Laravel for Go app yet'));
+  await press('Continue');
+  await page.selectOption('.prim:has-text("Mail") select', 'log');
+  await shot('wizard-2-runs-on');
+  await press('Continue');
+  await page.check('text=Anyone may register an account');
+  await shot('wizard-3-api');
+  await press('Continue');
+  await page.click('.templates >> text=Shop');
+  await shot('wizard-4-entities');
+  await press('Continue');
+  await page.selectOption('.access-row:has-text("Customer") select', 'admins');
+  check('it asks whether the app has pages', await page.isChecked('.choice:has-text("With pages") input'));
+  await shot('wizard-5-access');
+  await press('Continue');
+  check('each step shows the command that does the same', (await page.locator('.plan .plan-cmd').allInnerTexts()).includes('highlevel add policy Customer list,show=authenticated create,update,delete=role:admin'));
+  check('starting the project names the language', (await page.locator('.plan .plan-cmd').allInnerTexts()).includes('highlevel init --name bookshop --lang go'));
+  await press('Create the app');
+  await page.waitForSelector('button:has-text("Open the storyboard")');
+  await shot('wizard-6-create');
+  const app = entry(empty, 'app.json');
+  check('the app entry has the name, the language, the mail service and the API', app.name === 'bookshop' && app.targets[0] === 'go' && app.primitives.mail === 'log' && app.apis[0].register === true);
+  check('and the language chosen is its one target: no php left from starting the project', JSON.stringify(app.targets) === '["go"]');
+  check('the models are written', entry(empty, 'models/Order.json').fields.length === 5 && has(empty, 'models/Customer.json'));
+  check('the policy chosen is written', entry(empty, 'policies/CustomerPolicy.json').rules.delete[0] === 'role:admin');
+  check('each model is in the API', has(empty, 'controllers/v1/OrderController.json') && has(empty, 'requests/v1/StoreOrderRequest.json'));
+  check('the pages are on', entry(empty, 'ui.json').api === 'v1');
+  const commands = await page.innerText('.make-app pre');
+  check('and it ends with the commands that make the app around them, for its language',
+    commands.includes('highlevel new bookshop --lang go') && commands.includes('npm run dev') && !commands.includes('laravel new') && !commands.includes('npx shadcn'));
+  await press('Open the storyboard');
+  await page.waitForSelector('#lane-Order');
+  check('the storyboard shows a lane for each model', (await page.locator('.lane').count()) === 2);
+  check('and says how to make the app around it', (await page.innerText('.notice')).includes('highlevel new bookshop --lang go'));
+  // Nothing is wrong yet: the header says there is no app, once, and in no colour of a problem.
+  const top = async () => (await page.innerText('.top-mid')) + ' | ' + (await page.innerText('.top-end'));
+  check('the header says “No app yet”, as no problem', (await page.innerText('.top-mid .pill.noapp')) === 'No app yet' && !(await page.isVisible('.top-mid .pill.bad')));
+  check('and neither it nor the storyboard says the apply is blocked', !/Blocked|blocked/.test(await top()) && !(await page.innerText('.notice')).includes('not a Laravel for Go app yet'));
+  await shot('wizard-7-storyboard');
+
+  // Not an app yet: apply is refused, says why and how on, and goes ahead once told to.
+  await page.click('.top-mid .pill.noapp');
+  await page.waitForSelector('.drawer-review');
+  check('the review says the folder is not an app yet', (await page.innerText('.drawer-review')).includes('This folder is not a Laravel for Go app yet'));
+  check('once, with the consent, and not as a blocked apply', !/Apply is blocked/.test(await page.innerText('.drawer-review')) && await page.isVisible('.drawer-review label.check:has-text("Write the code here all the same")'));
+  await page.click('.drawer-foot button');
+  await page.waitForSelector('.refused');
+  check('apply is refused there, with the command that makes the app', (await page.innerText('.refused')).includes('highlevel new bookshop --lang go') && !has(empty, 'state/app.json'));
+  check('and the consent says what it costs', (await page.innerText('.drawer-review .consent-cost')).includes('only while its files are left as Highlevel wrote them'));
+  await shot('review-no-app');
+  await page.check('.drawer-review label.check:has-text("Write the code here all the same") input');
+  await page.click('.drawer-foot button');
+  await settled();
+  check('and writes the code once told to', has(empty, 'state/app.json'));
+  const noAppDone = await page.innerText('.drawer-review');
+  check('then says what it wrote, and that `highlevel new` makes the app around it',
+    /\d+ files written\./.test(noAppDone) && noAppDone.includes('There is no app here to run it yet') && noAppDone.includes('highlevel new bookshop --lang go'));
+  check('with no steps for an app that is not there', !/conform|highlevel\.css|npm run|migrate/.test(noAppDone));
+  check('and the header still says there is no app, not that all is well', (await page.innerText('.top-mid .pill.noapp')) === 'No app yet' && !/No problems/.test(await top()));
+  await shot('review-no-app-written');
+  await page.keyboard.press('Escape');
+
+  console.log('The storyboards of the example app');
+  await page.goto(await consoleIn(shop, { HIGHLEVEL_CLAUDE: fake }));
+  await page.waitForSelector('#lane-Order');
+  check('five models and two jobs are drawn', (await page.locator('.lane:not(.flow)').count()) === 5 && (await page.locator('.lane.job-lane').count()) === 2);
+  check('the actions and the notifications have lanes of their own', (await page.locator('.lane.action-lane').count()) === 4 && (await page.locator('.lane.note-lane').count()) === 2);
+  check('the table is drawn from the resource', (await page.locator('#lane-Order .rows th').allInnerTexts()).join(' ').toUpperCase().includes('NUMBER'));
+  await shot('board');
+
+  // A model: add a field, which also joins the table and the forms.
+  await page.click('#lane-Order .frame >> nth=0');
+  await press('+ Field');
+  await page.fill('.field-form input >> nth=0', 'gift_note');
+  await page.selectOption('.field-form select >> nth=0', 'longtext');
+  await page.check('.field-form >> text=May be empty');
+  await shot('entity-add-field');
+  await press('Add field');
+  await settled();
+  const order = () => entry(shop, 'domains/sales/models/Order.json');
+  check('the field is in the model', order().fields.some((f) => f.name === 'gift_note' && f.type === 'longtext' && f.optional));
+  check('and in the table and both forms', entry(shop, 'domains/sales/resources/v1/OrderResource.json').fields.includes('gift_note')
+    && entry(shop, 'domains/sales/requests/v1/StoreOrderRequest.json').fields.includes('gift_note')
+    && entry(shop, 'domains/sales/requests/v1/UpdateOrderRequest.json').fields.includes('gift_note'));
+
+  // A change the app would not be valid with is refused, and says why.
+  await page.click('.pick-row:has-text("gift_note")');
+  await page.selectOption('.field-form select >> nth=0', 'belongs_to');
+  await press('Save field');
+  await page.waitForSelector('.refused');
+  check('a relation to nothing is refused and nothing is written', order().fields.find((f) => f.name === 'gift_note').type === 'longtext');
+  await shot('entity-refused');
+  await press('Cancel');
+
+  // Rename through the same form: the operation that renames it everywhere.
+  await page.click('.pick-row:has-text("gift_note")');
+  await page.fill('.field-form input >> nth=0', 'gift_message');
+  await press('Save field');
+  await settled();
+  check('a renamed field is renamed in the forms too', order().fields.some((f) => f.name === 'gift_message')
+    && entry(shop, 'domains/sales/requests/v1/StoreOrderRequest.json').fields.includes('gift_message'));
+
+  // A value of an enum is renamed from its field, wherever it is named, and back.
+  await page.click('.pick-row:has-text("status")');
+  await page.selectOption('[data-rename-value] select', 'shipped');
+  await page.fill('[data-rename-value] input', 'sent');
+  await shot('entity-rename-value');
+  await page.click('[data-rename-value] button');
+  await settled();
+  const status = () => order().fields.find((f) => f.name === 'status');
+  check('a value is renamed in the field, the steps and the forms', JSON.stringify(status().values) === '["draft","paid","sent"]'
+    && entry(shop, 'domains/sales/actions/ShipPaidOrders.json').steps[1].do[0].set.status === 'sent'
+    && JSON.stringify(entry(shop, 'domains/sales/forms/Order.json').sections[2].fields[0].when.status) === '["paid","sent"]');
+  await page.fill('[data-rename-value] input', 'shipped');
+  await page.click('[data-rename-value] button');
+  await settled();
+  await press('Cancel');
+
+  // Table: a filter and the order of columns.
+  await page.click('#lane-Order .frame >> nth=1');
+  await page.check('.sec:has-text("Filters") >> text=number');
+  await settled();
+  check('a filter ticked is in the controller', entry(shop, 'domains/sales/controllers/v1/OrderController.json').filters.includes('number'));
+  await page.click('.ordered li:has-text("gift_message") button[title="Remove"]');
+  await settled();
+  check('a column removed leaves the resource', !entry(shop, 'domains/sales/resources/v1/OrderResource.json').fields.includes('gift_message'));
+  await shot('table');
+
+  // Forms.
+  await page.click('#lane-Order .frame >> nth=2');
+  await page.click('.ordered li:has-text("owner") button[title="Remove"]');
+  await settled();
+  check('an input removed leaves the request', !entry(shop, 'domains/sales/requests/v1/StoreOrderRequest.json').fields.includes('owner'));
+  await shot('form');
+
+  // Access.
+  await page.click('#lane-Order .frame >> nth=4');
+  await page.selectOption('.access-edit tr:has-text("delete") select', 'role');
+  await page.fill('.access-edit tr:has-text("delete") input', 'manager');
+  await page.click('.access-edit tr:has-text("delete") button:has-text("Add")');
+  await settled();
+  check('a role added is in the policy', entry(shop, 'domains/sales/policies/OrderPolicy.json').rules.delete.includes('role:manager'));
+  await shot('access');
+
+  // Hooks.
+  await page.click('#lane-Order .frame >> nth=5');
+  await page.selectOption('.drawer .inline select >> nth=0', 'updated');
+  await page.click('.drawer .inline button:has-text("Add")');
+  await settled();
+  check('a hook added becomes an event and a listener', has(shop, 'domains/sales/events/OrderUpdated.json') && has(shop, 'domains/sales/listeners/SendReceiptOnOrderUpdated.json'));
+  await shot('hooks');
+
+  // A job: add a step that uses an earlier result, and a schedule.
+  await page.click('#job-PruneDrafts .frame >> nth=0');
+  await press('+ Step');
+  await page.selectOption('.step-form select.fn', 'log.warning');
+  await page.fill('.step-form input >> nth=0', '$message');
+  await page.fill('.step-form input >> nth=-1', '$any_removed');
+  await shot('job-add-step');
+  await press('Add step');
+  await settled();
+  const prune = () => entry(shop, 'domains/sales/jobs/PruneDrafts.json');
+  check('the step is written as a call', JSON.stringify(prune().steps[4]) === JSON.stringify({ call: 'log.warning', args: ['$message'], when: '$any_removed' }));
+  await page.fill('.drawer input[list="cadences"]', 'every 5 minutes');
+  await press('Schedule');
+  await settled();
+  check('the schedule is added', JSON.stringify(entry(shop, 'schedules.json')).includes('every 5 minutes'));
+  check('the job is drawn with its steps', (await page.locator('#job-PruneDrafts .frame').count()) === 7);
+  await shot('job');
+
+  // Actions: steps of every kind, blocks inside blocks, and the endpoints that run them.
+  await page.keyboard.press('Escape');
+  await page.locator('#action-ShipPaidOrders').scrollIntoViewIfNeeded();
+  check('an action is drawn with what calls it and its steps', (await page.locator('#action-PayOrder .frame').count()) === 9);
+  await shot('action-lanes');
+  await page.click('#action-ShipPaidOrders .frame >> nth=0');
+  await shot('action');
+  await page.click('.drawer .block button:has-text("+ Step")');
+  await page.selectOption('.step-form select.kind', 'dispatch');
+  await page.selectOption(labelled('Job') + ' select', 'SendReceipt');
+  await page.fill(labelled('Order (Order)') + ' input', '$order');
+  await page.fill('.step-form .cond input >> nth=0', '$order.total');
+  await page.selectOption('.step-form .cond select', 'is.at_least');
+  await page.fill('.step-form .cond input >> nth=1', '100');
+  await shot('action-add-step');
+  await press('Add step');
+  await settled();
+  const ship = () => entry(shop, 'domains/sales/actions/ShipPaidOrders.json');
+  check('a step is added inside the loop, with its condition', JSON.stringify(ship().steps[1].do[2]) === JSON.stringify({ dispatch: 'SendReceipt', args: ['$order'], when: { call: 'is.at_least', args: ['$order.total', 100] } }));
+  await page.click('.drawer .pick-row:has(.step-line) >> nth=0');
+  await page.fill(labelled('At most') + ' input', '50');
+  await shot('action-edit-query');
+  await press('Save step');
+  await settled();
+  check('a query is changed in its form and keeps the rest', ship().steps[0].limit === 50 && ship().steps[0].where.status === 'paid' && ship().steps[0].sort === 'created_at');
+
+  await page.click('#lane-Order .frame >> nth=6');
+  await page.fill(labelled('Called') + ' input', 'settle');
+  await page.selectOption(labelled('Runs') + ' select', 'PayOrder');
+  await page.selectOption(labelled('Who may') + ' select', 'role:admin');
+  await shot('endpoints');
+  await page.click('.drawer .actions button:text-is("Add")');
+  await settled();
+  check('an endpoint is added with who may call it', entry(shop, 'domains/sales/controllers/v1/OrderController.json').endpoints.some((e) => e.name === 'settle' && e.action === 'PayOrder')
+    && JSON.stringify(entry(shop, 'domains/sales/policies/OrderPolicy.json').rules.settle) === '["role:admin"]');
+  check('and is drawn on the model', (await page.locator('#lane-Order .endpoints li').count()) === 5);
+  await page.selectOption('[data-rename-endpoint] select', 'settle');
+  await page.fill('[data-rename-endpoint] input', 'settle_up');
+  await page.click('[data-rename-endpoint] button');
+  await settled();
+  check('an endpoint is renamed with its rule', entry(shop, 'domains/sales/controllers/v1/OrderController.json').endpoints.some((e) => e.name === 'settle_up')
+    && JSON.stringify(entry(shop, 'domains/sales/policies/OrderPolicy.json').rules.settle_up) === '["role:admin"]' && !entry(shop, 'domains/sales/policies/OrderPolicy.json').rules.settle);
+  await page.fill('[data-rename-endpoint] input', 'settle');
+  await page.click('[data-rename-endpoint] button');
+  await settled();
+
+  await page.click('.rail-head:has-text("Actions") .add');
+  await page.fill('.drawer input >> nth=0', 'ReopenOrder');
+  await page.selectOption(labelled('Is given') + ' select', 'Order');
+  await page.selectOption('.step-form select.kind', 'update');
+  await page.fill(labelled('The record') + ' input', '$order');
+  await press('+ Field');
+  await page.selectOption('.step-form .field-row select', 'status');
+  await page.fill('.step-form .field-row input', 'draft');
+  await shot('new-action');
+  await press('Create action');
+  await settled();
+  check('an action is created in its domain, changing the record it is given', JSON.stringify(entry(shop, 'domains/sales/actions/ReopenOrder.json').steps[0]) === JSON.stringify({ update: '$order', set: { status: 'draft' } }));
+
+  await page.click('#note-OrderPaid .frame >> nth=0');
+  await page.fill(labelled('Subject') + ' input', 'Thank you for order {order.number}');
+  await page.check('.drawer >> text=kept in the app');
+  await press('+ Value');
+  const keptRow = '.drawer .field-row:has(input[placeholder="a value, or $name"]) input';
+  await page.fill(keptRow + ' >> nth=0', 'order_id');
+  await page.fill(keptRow + ' >> nth=1', '$order.id');
+  await page.fill(labelled('Title') + ' input', 'Paid: {order.number}');
+  await page.selectOption(labelled('Tone') + ' select', 'success');
+  await shot('notification');
+  await page.click('.drawer .actions button:text-is("Save")');
+  await settled();
+  const paid = entry(shop, 'domains/sales/notifications/OrderPaid.json');
+  check('a notification is changed: what it says and how it goes out', paid.subject === 'Thank you for order {order.number}' && paid.via.includes('database') && paid.via.includes('mail') && paid.data.order_id === '$order.id');
+  check('and what the bell shows of it', JSON.stringify(paid.notice) === JSON.stringify({ title: 'Paid: {order.number}', tone: 'success' }));
+  await page.locator('#note-OrderPaid').scrollIntoViewIfNeeded();
+  await shot('notification-lane');
+
+  // A new job and a new model.
+  await page.click('.rail-head:has-text("Jobs") .add');
+  await page.fill('.drawer input >> nth=0', 'Welcome');
+  await page.selectOption('.drawer .field:has-text("Is given") select', 'Customer');
+  await page.fill('.step-form input >> nth=0', '$customer.name');
+  await press('Create job');
+  await settled();
+  check('a job is created with its parameter', entry(shop, 'jobs/Welcome.json').params[0].type === 'Customer');
+  await page.click('.rail-head:has-text("Models") .add');
+  await page.fill('.drawer input >> nth=0', 'Coupon');
+  await page.fill('.drawer .field-row input >> nth=0', 'code');
+  await press('Create model');
+  await settled();
+  check('a model is created with its policy and its resource in the API', has(shop, 'models/Coupon.json') && has(shop, 'policies/CouponPolicy.json') && has(shop, 'controllers/v1/CouponController.json'));
+
+  // The art board: zoomed with its tools and keys, panned by dragging, with a map of the whole.
+  console.log('The art board and the entry points');
+  await page.click('.drawer .close').catch(() => {});
+  const zoom = () => page.evaluate(() => Number(document.querySelector('.canvas').style.zoom || 1));
+  const at = () => page.evaluate(() => { const b = document.querySelector('.board'); return [b.scrollLeft, b.scrollTop]; });
+  await page.keyboard.press('0');
+  check('the board is at its actual size', (await zoom()) === 1 && (await page.innerText('.stage-tools .pct')) === '100%');
+  await page.click('.stage-tools button >> nth=0');
+  check('the tools zoom out', (await zoom()) === 0.8 && (await page.innerText('.stage-tools .pct')) === '80%');
+  await page.keyboard.press('f');
+  const fitted = await page.evaluate(() => { const b = document.querySelector('.board'); return [b.scrollWidth - b.clientWidth, Number(document.querySelector('.canvas').style.zoom)]; });
+  check('fit brings the whole width into view', fitted[0] <= 4 && fitted[1] < 0.8);
+  await page.keyboard.press('0');
+  check('the map shows every lane', !(await page.isHidden('.minimap')) && (await page.locator('.minimap .mm').count()) === (await page.locator('.lane[data-map]').count()));
+  await page.click('.rail a:has-text("PayOrder")');
+  await page.waitForFunction(() => document.querySelector('.board').scrollTop > 400);
+  const still = async () => { let was; do { was = await at(); await page.waitForTimeout(120); } while (String(was) !== String(await at())); };
+  await still();
+  const before = await at();
+  const box = await page.locator('.board').boundingBox();
+  await page.mouse.move(box.x + 700, box.y + 500);
+  await page.mouse.down();
+  await page.mouse.move(box.x + 540, box.y + 380, { steps: 6 });
+  await page.mouse.up();
+  const after = await at();
+  check('dragging pans the board', after[0] - before[0] === 160 && after[1] - before[1] === 120);
+  check('and a drag is not a click', !(await page.isVisible('.drawer')));
+  await page.mouse.click(box.x + box.width - 60, box.y + box.height - 120);
+  check('the map moves the view', (await at())[0] !== after[0] || (await at())[1] !== after[1]);
+  await shot('artboard');
+
+  // Entry points: every way in, and what happens then.
+  await page.click('.seg button:has-text("Entry points")');
+  await page.waitForSelector('.wf');
+  const ways = await page.locator('.wf').count();
+  check('every entry point is listed and drawn', ways > 30 && ways === (await page.locator('.ep-link').count()) && String(ways) === (await page.innerText('.seg .n')).trim());
+  const kinds = await page.evaluate(() => ['http', 'schedule', 'command', 'event'].map((k) => document.querySelectorAll('.wf-' + k).length));
+  check('by what lets them in: the API, the clock, the terminal, a record', String(kinds) === '36,3,1,2' && ways === 42);
+  const pay = '#ep-post-api-v1-orders-id-pay';
+  await page.click('.ep-link:has-text("/orders/{id}/pay")');
+  await page.waitForFunction((id) => { const r = document.querySelector(id).getBoundingClientRect(); return r.left > 200 && r.left < 400; }, pay);
+  check('an endpoint is drawn from who gets in to what comes back',
+    (await page.locator(pay + ' .node-gate .exit').allInnerTexts()).join(' ') === '401 404 403'
+    && (await page.innerText(pay + ' .region-action > .region-head')).includes('PayOrder')
+    && (await page.innerText(pay + ' .node-answer >> nth=-1')).startsWith('200'));
+  check('with what its steps refuse', (await page.locator(pay + ' .node-fail .exit').allInnerTexts()).join(' ') === '409 422');
+  check('and what it sets off: a notification and a job, drawn beside it',
+    (await page.locator(pay + ' .wf-spawns .node-note').count()) === 1 && (await page.innerText(pay + ' .wf-spawns .region-job > .region-head')).includes('SendReceipt'));
+  await shot('entry-pay');
+  await page.click(pay + ' .node-write');
+  await page.waitForSelector('.drawer .step-form');
+  check('a step opens in its action', (await page.innerText('.drawer-head')).includes('PayOrder') && (await page.locator(pay + ' .node-write.on').count()) === 1);
+  await page.click(pay + ' .node-gate:has-text("Allowed")');
+  await page.waitForSelector('.drawer h3:has-text("Order")').catch(() => {});
+  check('and a check opens where it is decided: the policy', (await page.innerText('.drawer-head')).toLowerCase().includes('policy'));
+  await page.click('.drawer .close');
+  check('a schedule runs its job', (await page.innerText('.wf-schedule >> nth=0')).includes('PruneDrafts') && (await page.locator('.wf-schedule >> nth=0').locator('.node-step').count()) >= 4);
+  check('a record changing starts what listens', (await page.innerText('.wf-event >> nth=0')).includes('SendReceipt'));
+
+  // The play button: a dry run of an entry point, played back over its cards.
+  const played = (id) => page.waitForSelector(id + '[data-played=done]');
+  const ended = (status) => page.waitForFunction((want) => { const el = document.querySelector('.drawer-play .outcome-status'); return el && el.textContent === want; }, status);
+  const ran = (sel) => page.locator(sel).evaluateAll((els) => els.map((el) => el.dataset.ran || '-').join(','));
+  const allRan = async (sel, state) => (await ran(sel)).split(',').every((got) => got === state);
+  check('every entry point has a play button', (await page.locator('.wf .play').count()) === ways);
+  await page.click(pay + ' .play');
+  await ended('200');
+  await played(pay);
+  check('play runs it dry and shows the answer it would give',
+    (await page.innerText(pay + ' .ran-chip')) === '200' && (await page.innerText('.outcome pre')).includes('"status": "paid"') && (await page.innerText('.outcome-asked')).includes('/api/v1/orders/1/pay'));
+  check('each card says what happened there',
+    (await ran(pay + ' .node-gate')) === 'done,done,done'
+    && (await page.innerText(pay + ' .node-gate >> nth=0')).includes('is signed in')
+    && (await ran(pay + ' .node-fail')) === 'skipped,skipped'
+    && (await page.innerText(pay + ' .node-write .ran')).includes('“draft” → “paid”')
+    && (await ran(pay + ' .node-answer >> nth=-1')) === 'done');
+  check('and what it set off: the notification sent, the job run from the queue',
+    (await ran(pay + ' .wf-spawns .node-note')) === 'sent' && (await allRan(pay + ' .wf-spawns .region-job', 'done'))
+    && (await page.locator(pay + ' .wf-spawns .region-job > .region-head .ran').allInnerTexts()).some((said) => said.includes('on a queue worker')));
+  check('the drawer lists what it would do, and what stands in for code written by hand',
+    (await page.locator('.fx-write').count()) === 1 && (await page.innerText('.fx-tell')).includes('Tells Ada Lovelace') && (await page.innerText('.fx-tell .mail')).includes('order A-1001')
+    && (await page.innerText('.fx-start >> nth=0')).includes('SendReceipt') && (await page.locator('[data-pretend=send_receipt]').count()) === 1
+    && (await page.locator('.trace-row').count()) > 10);
+  await shot('play');
+  await page.selectOption('[data-scenario=as]', 'guest');
+  await page.click('.play-again');
+  await ended('401');
+  await played(pay);
+  check('played again as nobody, it stops at the door',
+    (await ran(pay + ' .node-gate')) === 'refused,-,-' && (await page.locator(pay + ' .node-write[data-ran]').count()) === 0 && (await page.innerText(pay + ' .ran-chip')) === '401'
+    && (await page.innerText('.drawer-play .sec >> nth=0')).includes('Nothing is written'));
+  await page.selectOption('[data-scenario=as]', '1');
+  await page.selectOption('[data-scenario=id]', '2');
+  await page.click('.play-again');
+  await ended('409');
+  await played(pay);
+  check('on an order that is not a draft, a step refuses and the action is undone',
+    (await ran(pay + ' .node-fail')) === 'refused,-' && (await ran(pay + ' .region-action')) === 'undone' && (await page.innerText('.outcome pre')).includes('is not a draft'));
+  await shot('play-refused');
+  await page.selectOption('[data-scenario=id]', '0');
+  await page.click('.play-again');
+  await ended('404');
+  await played(pay);
+  check('and a record that does not exist is not found', (await ran(pay + ' .node-gate')) === 'done,refused,-');
+  // By now the form for a new order no longer asks for its owner, which the database needs: a dry run finds that out.
+  const broken = '#ep-post-api-v1-orders';
+  await page.evaluate((id) => focusId(id.slice(1)), broken);
+  await page.click(broken + ' .play');
+  await ended('500');
+  await played(broken);
+  check('a request the code would choke on says why', (await page.innerText('.outcome-broke')).includes('owner would be left empty') && (await ran(broken + ' .node-write')) === 'failed' && (await page.innerText(broken + ' .ran-chip')) === '500');
+  const create = '#ep-post-api-v1-customers';
+  await page.evaluate((id) => focusId(id.slice(1)), create);
+  await page.click(create + ' .play');
+  await ended('201');
+  await played(create);
+  check('creating a record is played with values that fit', (await ran(create + ' .node-write')) === 'done' && (await page.inputValue('[data-input=name]')) !== '' && (await page.locator('.fx-write').count()) === 1);
+  await page.fill('[data-input=name]', '');
+  await page.click('.play-again');
+  await ended('422');
+  await played(create);
+  check('what is sent can be changed: without a name it does not fit', (await ran(create + ' .node-input')) === 'refused' && (await page.innerText('.outcome pre')).includes('name field is required') && (await page.locator('.fx-write').count()) === 0);
+  const shipped = '#ep-post-api-v1-orders-ship-paid';
+  await page.evaluate((id) => focusId(id.slice(1)), shipped);
+  await page.click(shipped + ' .play');
+  await ended('200');
+  await played(shipped);
+  check('a loop and a called action are played through',
+    (await ran(shipped + ' .region-each')) === 'done' && (await page.innerText(shipped + ' .region-each .node-write .ran')).includes('“shipped”')
+    && (await page.innerText(shipped + ' .region-action .region-action > .region-head .ran')).includes('revenue ='));
+  const nightly = await page.locator('.wf-schedule:has-text("PruneDrafts") >> nth=0').getAttribute('id');
+  await page.evaluate((id) => focusId(id), nightly);
+  await page.click('#' + nightly + ' .play');
+  await ended('Due');
+  check('a schedule is played as the scheduler, at the next minute it is due', /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(await page.inputValue('[data-scenario=now]')) && (await page.innerText('.outcome-asked')).startsWith('The scheduler, at'));
+  await page.fill('[data-pretend=prune_drafts]', '4');
+  await page.click('.play-again');
+  await page.waitForFunction(() => { const el = document.querySelector('.drawer-play .fx-log'); return el && el.textContent.includes('removed: 4'); });
+  await played('#' + nightly);
+  check('its job is played, with what its hand-written code is said to return', (await allRan('#' + nightly + ' .region-job', 'done')) && (await page.innerText('#' + nightly + ' .ran-chip')) === 'due');
+  await page.fill('[data-scenario=now]', '2026-01-01 00:01');
+  await page.click('.play-again');
+  await ended('Nothing due');
+  check('at a minute it is not due, it says so', (await page.innerText('#' + nightly + ' .ran-chip')) === 'nothing due');
+  const command = '#' + await page.locator('.wf-command >> nth=0').getAttribute('id');
+  await page.evaluate((id) => focusId(id.slice(1)), command);
+  await page.click(command + ' .play');
+  await ended('Exit 0');
+  check('a command is played as it is run', (await page.innerText('.outcome-asked')).includes('php artisan job:prune-drafts') && (await page.innerText('.outcome pre')).includes('PruneDrafts ran'));
+  await page.selectOption('[data-scenario=queue]', 'queue');
+  await page.click('.play-again');
+  await page.waitForFunction(() => document.querySelector('.drawer-play .outcome pre').textContent.includes('handed to the queue'));
+  check('and with --queue, its job is handed to a queue worker', (await page.innerText('.outcome-asked')).includes('--queue') && (await page.innerText(command + ' .ran-chip')) === 'exit 0');
+  const happened = await page.locator('.wf-event >> nth=0').getAttribute('id');
+  await page.evaluate((id) => focusId(id), happened);
+  await page.click('#' + happened + ' .play');
+  await ended('Done');
+  await played('#' + happened);
+  check('and so is a record changing', (await ran('#' + happened + ' .node-trigger')) === 'done' && (await ran('#' + happened + ' .region-job >> nth=0')) === 'done');
+  await page.click(pay + ' .ran-clear');
+  check('a dry run is cleared from the board', (await page.locator(pay + ' [data-ran]').count()) === 0 && (await page.locator(pay + ' .ran-chip').count()) === 0 && (await page.locator(shipped + ' [data-ran]').count()) > 5);
+  await page.keyboard.press('Escape');
+  await page.fill('.rail-filter', 'settle');
+  check('the list is narrowed by what is typed', (await page.locator('.ep-link:visible').count()) === 1 && (await page.locator('.wf:visible').count()) === 1);
+  await page.fill('.rail-filter', '');
+  check('and comes back', (await page.locator('.wf:visible').count()) === ways);
+  await page.fill('.rail-filter', 'no such thing');
+  check('or says that nothing matches', await page.isVisible('.ep-none'));
+  await page.fill('.rail-filter', '');
+  await page.keyboard.press('Escape');
+  await shot('entry');
+
+  // Composing: a new way in is made with its work, and its steps are added on the workflow.
+  await page.click('.new-entry');
+  await page.selectOption('[data-new=model]', 'Order');
+  await page.fill('[data-new=name]', 'cancel');
+  check('a new endpoint names its action and shows its address', (await page.inputValue('[data-new=work]')) === 'CancelOrder' && (await page.innerText('.new-address')) === 'POST /api/v1/orders/{id}/cancel');
+  await page.selectOption('[data-new=allow]', 'role:admin');
+  await page.fill('[data-new=about]', 'Cancels an order that was not paid.');
+  await page.selectOption('.step-form select.kind', 'update');
+  await page.fill(labelled('The record') + ' input', '$order');
+  await press('+ Field');
+  await page.selectOption('.step-form .field-row select', 'note');
+  await page.fill('.step-form .field-row input', 'cancelled');
+  await shot('compose');
+  await press('Create it');
+  await settled();
+  const cancel = '#ep-post-api-v1-orders-id-cancel';
+  await page.waitForSelector(cancel);
+  const cancelled = () => entry(shop, 'domains/sales/actions/CancelOrder.json');
+  check('one form makes the endpoint, its action and its rule',
+    JSON.stringify(cancelled().params) === '[{"name":"order","type":"Order"}]' && JSON.stringify(cancelled().steps) === '[{"update":"$order","set":{"note":"cancelled"}}]'
+    && entry(shop, 'domains/sales/controllers/v1/OrderController.json').endpoints.some((e) => e.name === 'cancel' && e.action === 'CancelOrder')
+    && JSON.stringify(entry(shop, 'domains/sales/policies/OrderPolicy.json').rules.cancel) === '["role:admin"]'
+    && entry(shop, 'glossary.json').terms.CancelOrder === 'Cancels an order that was not paid.');
+  check('and leaves it open for its next step', (await page.innerText('.drawer-head')).includes('CancelOrder') && (await page.locator('.drawer .step-form').count()) === 1
+    && (await page.locator(cancel + ' .add-last .add-point.on').count()) === 1);
+  await page.selectOption('.step-form select.fn', 'log.info');
+  await page.fill('.step-form input >> nth=0', '$order.number');
+  await press('Add step');
+  await settled();
+  check('the next step is added at the end', cancelled().steps.length === 2 && cancelled().steps[1].call === 'log.info');
+  await page.hover(cancel + ' .region-action');
+  await page.click(cancel + ' .region-action .stem > .add-point');
+  await page.waitForSelector('.drawer .editing .step-form');
+  await page.selectOption('.step-form select.kind', 'fail');
+  await page.fill('.step-form input >> nth=0', 'A paid order cannot be cancelled.');
+  await page.fill('.step-form .cond input >> nth=0', '$order.status');
+  await page.selectOption('.step-form .cond select', 'is.equal');
+  await page.fill('.step-form .cond input >> nth=1', 'paid');
+  await shot('compose-step');
+  await press('Add step');
+  await settled();
+  check('a plus on the line puts a step in between', cancelled().steps.length === 3 && cancelled().steps[1].fail === 'A paid order cannot be cancelled.' && cancelled().steps[2].call === 'log.info');
+  await page.click(cancel + ' .add-first .add-point');
+  await page.waitForSelector('.drawer .editing .step-form');
+  await page.selectOption('.step-form select.fn', 'log.warning');
+  await page.fill('.step-form input >> nth=0', 'cancelling');
+  await press('Add step');
+  await settled();
+  check('or before the first', cancelled().steps.length === 4 && cancelled().steps[0].call === 'log.warning' && 'update' in cancelled().steps[1]);
+  await page.keyboard.press('Escape');
+  await page.click(cancel + ' .play');
+  await ended('204');
+  await played(cancel);
+  check('what was composed is played at once', (await ran(cancel + ' .node-write')) === 'done' && (await ran(cancel + ' .node-fail')) === 'skipped' && (await page.innerText('.fx-write')).includes('cancelled'));
+  await page.selectOption('[data-scenario=id]', '2');
+  await page.click('.play-again');
+  await ended('422');
+  await played(cancel);
+  check('and its refusal undoes the write before it', (await ran(cancel + ' .region-action')) === 'undone' && (await page.locator('.fx-write.undone').count()) === 1);
+  await page.keyboard.press('Escape');
+  const had = await page.evaluate(() => ['schedule', 'event'].map((k) => document.querySelectorAll('.wf-' + k).length));
+  await page.click('.new-entry');
+  await page.selectOption('[data-new=how]', 'schedule');
+  await page.fill('[data-new=cadence]', 'hourly');
+  await page.fill('[data-new=work]', 'Tidy');
+  await page.fill('.step-form input >> nth=0', 'tidying');
+  await press('Create it');
+  await settled();
+  check('a schedule is composed with its job', entry(shop, 'jobs/Tidy.json').steps[0].call === 'log.info' && JSON.stringify(entry(shop, 'schedules.json')).includes('"Tidy"')
+    && (await page.locator('.wf-schedule').count()) === had[0] + 1);
+  await page.click('.new-entry');
+  await page.selectOption('[data-new=how]', 'record');
+  await page.selectOption('[data-new=model]', 'Customer');
+  await page.selectOption('[data-new=moment]', 'deleted');
+  await page.fill('[data-new=work]', 'ForgetCustomer');
+  await page.fill('.step-form input >> nth=0', '$customer.name');
+  await press('Create it');
+  await settled();
+  check('and a record changing with the job that listens', JSON.stringify(entry(shop, 'domains/sales/jobs/ForgetCustomer.json').params) === '[{"name":"customer","type":"Customer"}]'
+    && (await page.locator('.wf-event').count()) === had[1] + 1 && (await page.innerText('.wf-event:has-text("Customer deleted")')).includes('ForgetCustomer'));
+  await page.click('.new-entry');
+  await page.selectOption('[data-new=model]', 'Order');
+  await page.fill('[data-new=name]', 'cancel');
+  await press('Create it');
+  check('a name that is taken is refused, and nothing is made', (await page.innerText('.drawer .refused')).includes('already is an action called CancelOrder'));
+  await page.keyboard.press('Escape');
+  await page.click('.seg button:has-text("Storyboard")');
+  await page.waitForSelector('#lane-Order');
+  check('the storyboard is where it was left', (await at())[1] > 400);
+
+  // The function library: every function a step can call, called with arguments, and the tests of the app's own.
+  await page.click('.rail-foot >> text=Function library');
+  await page.waitForSelector('.library');
+  const shelf = async (kind) => page.locator('.fn-card.fn-' + kind).count();
+  check('the library lists the actions, the native functions and the standard ones', (await shelf('action')) === (await page.evaluate(() => actions().length)) && (await shelf('native')) === 2 && (await shelf('standard')) > 50);
+  await page.waitForSelector('.tests-sum:not([data-passed=""])');
+  const sum = async () => page.evaluate(() => { const el = document.querySelector('.tests-sum'); return [Number(el.dataset.passed), Number(el.dataset.failed)]; });
+  const first = await sum();
+  check('the tests of the actions are played as the library opens', first[0] + first[1] === 9 && (await page.locator('.test-chip.is-ok, .test-chip.is-bad').count()) === 4);
+  // Further up, a second trigger was added that starts SendReceipt when an order changes. A test of PayOrder expects it once.
+  check('and one of them has caught what an earlier edit changed', first[1] === 1 && (await page.innerText('#fn-PayOrder .test-chip')).includes('1 of 3 fails'));
+  await page.click('#fn-PayOrder');
+  await page.waitForSelector('.test-row.is-bad .test-problems');
+  check('saying what happened in place of what was expected', (await page.innerText('.test-row.is-bad .test-problems')) === 'it started SendReceipt, SendReceipt, where SendReceipt was expected');
+  await page.fill('.rail-filter', 'slug');
+  check('the library is filtered as it is typed in', (await page.locator('.fn-card:visible').count()) === 1);
+  await page.click('#fn-str\\.slug');
+  await page.fill('[data-arg=text]', 'Hello World');
+  await page.click('[data-call]');
+  await page.waitForSelector('.fn-result');
+  check('a standard function is called with arguments', (await page.innerText('.fn-result .fn-value')) === '"hello-world"');
+  await shot('function-call');
+  await page.fill('.rail-filter', '');
+  await page.click('#fn-prune_drafts');
+  await page.fill('[data-arg=older_than_days]', '30');
+  await page.fill('[data-arg-pretend]', '7');
+  await page.click('[data-call]');
+  await page.waitForSelector('.fn-result .fx-note');
+  check('a native function answers with what it is taken to return, and says it was not run', (await page.innerText('.fn-result .fn-value')) === '7' && (await page.innerText('.fn-result .fx-note')).includes('was not run'));
+
+  // A test for an action of the app: tried, kept as what is expected, and played.
+  const reopen = () => entry(shop, 'domains/sales/actions/ReopenOrder.json');
+  const row = (name, state) => '.test-row[data-test="' + name + '"]' + (state ? '[data-state=' + state + ']' : '');
+  check('an action with no test says so', (await page.innerText('#fn-ReopenOrder .test-chip')) === 'no tests');
+  await page.click('#fn-ReopenOrder');
+  await page.click('[data-test-new]');
+  await page.fill('[data-test-field=name]', 'a paid order is a draft again');
+  await page.fill('[data-given=order]', '1');
+  await page.fill('[data-test-field=records]', '{"Order": [{"id": 1, "status": "paid"}]}');
+  await page.click('[data-test-try]');
+  await page.waitForSelector('.test-tried .outcome');
+  check('a test is tried as a dry run before it is kept', (await page.innerText('.test-tried')).includes('status paid → draft'));
+  await page.click('[data-test-keep]');
+  check('what it did becomes what is expected', (await page.inputValue('[data-test-field=expect]')) === 'works'
+    && JSON.parse(await page.inputValue('[data-test-field=leaves]')).Order[0].status === 'draft' && (await page.inputValue('[data-test-field=tells]')) === 'none');
+  await shot('test-form');
+  await page.click('[data-test-save]');
+  await page.waitForSelector(row('a paid order is a draft again', 'ok'));
+  const kept = reopen().tests[0];
+  check('the test is written with the action, and passes', kept.given.order === 1 && kept.records.Order[0].status === 'paid' && kept.expect.returns === undefined && kept.expect.records.Order[0].status === 'draft' && kept.expect.tells.length === 0
+    && (await page.innerText('#fn-ReopenOrder .test-chip')).includes('1 test passes'));
+
+  // A test that does not hold says what happened in its place.
+  await page.click('[data-test-new]');
+  await page.fill('[data-test-field=name]', 'a draft is refused');
+  await page.fill('[data-given=order]', '1');
+  await page.fill('[data-test-field=records]', '{"Order": [{"id": 1, "status": "draft"}]}');
+  await page.selectOption('[data-test-field=expect]', 'fails');
+  await page.fill('[data-test-field=fails]', 'It is a draft already.');
+  await page.click('[data-test-save]');
+  await page.waitForSelector(row('a draft is refused', 'bad'));
+  check('a failing test says what happened instead', (await page.innerText(row('a draft is refused') + ' .test-problems')).includes('it did not refuse') && (await page.innerText('#fn-ReopenOrder .test-chip')).includes('1 of 2 fails')
+    && (await sum())[1] === first[1] + 1 && (await page.getAttribute('.tests-sum', 'class')).includes('is-bad'));
+  await shot('test-failing');
+  // The action is made to do what the test says: a step that refuses a draft, put in first.
+  const action = entry(shop, 'domains/sales/actions/ReopenOrder.json');
+  action.steps.unshift({ fail: 'It is a draft already.', when: { call: 'is.equal', args: ['$order.status', 'draft'] } });
+  fs.writeFileSync(path.join(shop, 'highlevel', 'domains/sales/actions/ReopenOrder.json'), JSON.stringify(action, null, 2));
+  await page.waitForSelector(row('a draft is refused', 'ok'), { timeout: 15000 });
+  check('the tests are played again when the steps change, wherever they are changed', (await page.innerText('#fn-ReopenOrder .test-chip')).includes('2 tests pass') && (await sum())[1] === first[1]);
+  await page.click(row('a draft is refused'));
+  await page.fill('[data-test-field=name]', 'a draft stays as it is');
+  await page.click('[data-test-save]');
+  await page.waitForSelector(row('a draft stays as it is', 'ok'));
+  check('a test is changed and renamed in place', reopen().tests.map((t) => t.name).join('|') === 'a paid order is a draft again|a draft stays as it is');
+  await page.click(row('a draft stays as it is') + ' .x');
+  await page.click('.ask button:has-text("Remove it")');
+  await settled();
+  check('and removed', reopen().tests.length === 1 && (await page.locator('.test-row').count()) === 1);
+  await shot('library');
+
+  // Native functions, settings, the raw entry.
+  await page.click('.rail-foot >> text=Declare a native function');
+  check('the native functions are listed as written', (await page.locator('.drawer .tag.ok').count()) === 2);
+  await shot('functions');
+  await page.click('.rail-foot >> text=Storyboard');
+  await page.waitForSelector('#lane-Order');
+  await page.click('.rail-foot >> text=App settings');
+  await page.fill('.drawer input >> nth=1', 'Europe/London');
+  await press('Save settings');
+  await settled();
+  check('the settings are saved', entry(shop, 'app.json').timezone === 'Europe/London');
+  await press('Edit as JSON');
+  await page.fill('.json', '{ "kind": "app" }');
+  await press('Save');
+  await page.waitForSelector('.refused');
+  check('a raw entry the app is not valid with is refused', entry(shop, 'app.json').name === 'shop');
+
+  // Design: the look of the app's own pages, as tokens over the kit's, seen in light and dark.
+  await page.click('.top .seg button:has-text("Design")');
+  await page.waitForSelector('.design .dz-preview.dz-dark');
+  const ui = () => entry(shop, 'ui.json');
+  const previewVar = (mode, name) => page.evaluate(([m, n]) => getComputedStyle(document.querySelector('.dz-preview.dz-' + m)).getPropertyValue('--t-' + n).trim(), [mode, name]);
+  check('the pages are listed with their paths', (await page.locator('.dz-pages tbody tr').count()) === (await page.evaluate(() => S.state.ui.screens.length)) && (await page.innerText('.dz-pages')).includes('/coupons') && (await page.innerText('.dz-pages')).includes('/orders'));
+  check('the previews start from the app’s tokens', (await previewVar('light', 'primary')) === ui().tokens.light.primary && (await previewVar('dark', 'background')) === 'oklch(0.145 0 0)');
+  await page.click('.dz-preset:has-text("Rose")');
+  check('a preset is seen at once in both modes, before it is saved', (await previewVar('light', 'primary')) === 'oklch(0.586 0.253 17.585)' && (await previewVar('dark', 'primary')) === 'oklch(0.712 0.194 13.428)' && !ui().tokens.light.primary.includes('17.585'));
+  await page.locator('#dz-shape .dz-option:has-text("Corners") .dz-slider').fill('0.875');
+  check('the corners are seen as the slider moves', (await previewVar('light', 'radius')) === '0.875rem' && (await page.innerText('#dz-shape .dz-slider-value')).includes('14px'));
+  await page.click('.dz-pane:not(.on)');
+  await page.locator('.dz-row[data-token="dark:background"] .dz-value').fill('oklch(0.2 0.02 260)');
+  await page.locator('.dz-row[data-token="dark:card"] .dz-value').fill('oklch(0.145 0 0)');
+  await page.click('.dz-actions .btn.primary');
+  await settled();
+  check('the tokens are saved, and what says the same as the kit is left out', ui().tokens.light.radius === '0.875rem' && ui().tokens.dark.background === 'oklch(0.2 0.02 260)' && ui().tokens.light.primary === 'oklch(0.586 0.253 17.585)' && !('card' in ui().tokens.dark) && ui().icons.Order === 'Receipt');
+  await page.click('.rail-foot >> text=Import a shadcn theme');
+  await page.fill('.dz-paste', ':root {\n  --radius: 0.5rem;\n  --primary: oklch(0.541 0.281 293.009);\n  --font-sans: Inter, sans-serif;\n}\n.dark {\n  --primary: 263.4 70% 50.4%;\n}\n@theme inline {\n  --color-primary: var(--primary);\n}');
+  await page.click('.drawer-foot .btn.primary');
+  check('a theme pasted as CSS comes into the draft', (await previewVar('dark', 'primary')) === 'hsl(263.4 70% 50.4%)' && (await previewVar('light', 'font-sans')) === 'Inter, sans-serif');
+  await page.click('.dz-actions .btn.primary');
+  await settled();
+  check('and takes the place of the tokens there were', JSON.stringify(ui().tokens) === JSON.stringify({ theme: { 'font-sans': 'Inter, sans-serif' }, light: { primary: 'oklch(0.541 0.281 293.009)', radius: '0.5rem' }, dark: { primary: '263.4 70% 50.4%' } }));
+  await page.click('.rail-foot >> text=Export as a registry item');
+  await page.waitForSelector('.dz-export');
+  const item = JSON.parse(await page.innerText('.dz-export'));
+  check('the tokens go out as a shadcn registry item, whole', item.type === 'registry:theme' && item.cssVars.dark.primary === 'hsl(263.4 70% 50.4%)' && item.cssVars.light.background === 'oklch(1 0 0)');
+  await shot('design');
+  await page.click('.drawer-foot >> text=Close');
+  // The app's shell: the sidebar or the header, and light and dark.
+  check('the previews draw the page in the kit’s sidebar, with a heading for each domain', (await page.locator('.dz-preview.dz-light .sh-side.v-inset .sh-label:text-is("Sales")').count()) === 1);
+  await page.waitForSelector('.dz-preview.dz-light .sh-label:text-is("Sales") svg[data-icon="BadgeDollarSign"]');
+  check('and the domain’s icon beside its heading, as the app draws it', (await page.locator('.dz-preview.dz-light .sh-label:text-is("Analytics") svg[data-icon="ChartLine"]').count()) === 1);
+  await page.click('.dz-pane.on .sh-trigger');
+  check('its button closes it to its icons', (await page.locator('.dz-preview.dz-light .sh-side.shut-icon').count()) + (await page.locator('.dz-preview.dz-dark .sh-side.shut-icon').count()) === 1);
+  check('the bar above the page has a rule after its button, then the bell, the light/dark button and the account menu at its right',
+    (await page.locator('.dz-preview.dz-light .sh-topbar .sh-trigger + .sh-rule').count()) === 1
+    && (await page.locator('.dz-preview.dz-light .sh-topbar .sh-buttons > *').evaluateAll((els) => els.map((e) => e.className.split(' ').pop()))).join(' ') === 'sh-bell sh-toggle sh-account'
+    && (await page.locator('.dz-preview.dz-light .sh-toggle[aria-label="Switch to dark mode"]').count()) === 1 && (await page.locator('.dz-preview.dz-dark .sh-toggle[aria-label="Switch to light mode"]').count()) === 1);
+  check('and the sidebar has neither a light and dark row nor the user at its foot',
+    (await page.locator('.dz-preview .sh-bar .sh-avatar').count()) === 0 && !(await page.innerText('.dz-preview.dz-light .sh-bar')).includes('Appearance'));
+  const editing = await page.evaluate(() => S.design.mode);
+  const other = editing === 'light' ? 'dark' : 'light';
+  await page.click(`.dz-preview.dz-${editing} .sh-toggle`);
+  check('the light/dark button turns the preview to the other mode', (await page.evaluate(() => S.design.mode)) === other);
+  await page.click(`.dz-preview.dz-${other} .sh-toggle`);
+  await page.click('.dz-layout:has-text("Header")');
+  await page.click('.dz-preview.dz-light .sh-menu button');
+  check('the header has a menu for a domain of more than one page, opened in one preview only', (await page.locator('.dz-preview.dz-light .sh-drop .sh-drop-link').count()) >= 2 && (await page.locator('.dz-preview.dz-dark .sh-drop').count()) === 0);
+  await page.click('#dz-look .dz-option:has-text("Dark mode") .pg-switch');
+  check('without a dark mode, the dark preview is set aside and the light/dark button cannot be had', (await page.locator('.dz-pane.unused').count()) === 1 && await page.isDisabled('#dz-look .dz-option:has-text("A light/dark button") .pg-switch') && (await page.locator('.dz-preview .sh-toggle').count()) === 0);
+  await page.click('.dz-actions .btn.primary');
+  await settled();
+  check('the navigation and the modes are saved, as far as they differ from the kit', JSON.stringify(ui().nav) === '{"layout":"header"}' && JSON.stringify(ui().appearance) === '{"dark":false}');
+  await page.click('.dz-layout:has-text("Sidebar")');
+  await page.click('#dz-look .dz-option:has-text("Dark mode") .pg-switch');
+  await page.click('.dz-actions .btn.primary');
+  await settled();
+  check('and the kit’s are left out', !('nav' in ui()) && !('appearance' in ui()));
+  // Links at the top of the sidebar, or at its foot.
+  await page.click('.dz-place.domain[data-key="domain:Analytics"] button:has-text("Bottom")');
+  check('a domain moved to the bottom is drawn at the foot of the sidebar, smaller, in both previews, before it is saved',
+    (await page.locator('.dz-preview .sh-bar > .sh-bottom:last-child .sh-link.small:has-text("Page views")').count()) === 2
+    && (await page.locator('.dz-preview .sh-label:text-is("Analytics")').count()) === 0 && !('nav' in ui()));
+  check('and a page of it is at the foot with it, until the domain comes back', await page.isDisabled('.dz-place[data-key="PageView"] button:has-text("Top")'));
+  await page.click('.dz-actions .btn.primary');
+  await settled();
+  check('saved, the entry names the domain at the bottom', JSON.stringify(ui().nav) === '{"bottom":["domain:Analytics"]}');
+  await page.click('.dz-place.domain[data-key="domain:Analytics"] button:has-text("Top")');
+  check('moved back, it is under its heading again, and the foot is empty', (await page.locator('.dz-preview .sh-bottom').count()) === 0 && (await page.locator('.dz-preview.dz-light .sh-label:text-is("Analytics")').count()) === 1);
+  await page.click('.dz-actions .btn.primary');
+  await settled();
+  check('and the entry says nothing of it', !('nav' in ui()));
+  // The mark and the name beside it, and the shape.
+  await page.click('#dz-mark .pg-seg button:has-text("Letters")');
+  await page.fill('.dz-letters', 'Sh');
+  check('letters are drawn as the mark as they are typed, in both previews', (await page.locator('.dz-preview .sh-logo.m-letters:has-text("Sh")').count()) === 2);
+  await page.click('#dz-mark .pg-seg button:has-text("Icon")');
+  await page.fill('#dz-mark .ip-search', 'ShoppingBag');
+  await page.click('#dz-mark .dz-icon-pick[data-icon-name="ShoppingBag"]');
+  await page.click('#dz-mark .dz-option:has-text("Name beside it") button:has-text("Its own")');
+  await page.fill('.dz-brand-name', 'Northwind');
+  check('the name is drawn beside the mark, and in the browser’s tab', (await page.innerText('.dz-preview.dz-light .sh-brand')).includes('Northwind') && (await page.innerText('.dz-tab-light')).includes('Northwind'));
+  await page.click('#dz-shape .pg-seg button:has-text("Compact")');
+  await page.click('#dz-shape .dz-shadow:has-text("Flat")');
+  check('density and shadows are seen at once', (await page.evaluate(() => getComputedStyle(document.querySelector('.dz-preview.dz-light')).getPropertyValue('--d').trim())) === '0.9' && (await previewVar('light', 'shadow-sm')) === '0 0 #0000');
+  await page.click('.dz-actions .btn.primary');
+  await settled();
+  check('the brand and the shape are saved', JSON.stringify(ui().brand) === '{"name":"Northwind","icon":"ShoppingBag"}' && ui().tokens.theme.spacing === '0.225rem' && ui().tokens.light['shadow-sm'] === '0 0 #0000' && !('shadow-md' in ui().tokens.light));
+  await page.click('#dz-mark .pg-seg button:has-text("Kit")');
+  await page.click('#dz-mark .dz-option:has-text("Name beside it") button:has-text("The app’s")');
+  await page.click('#dz-shape .pg-seg button:has-text("Default")');
+  await page.click('#dz-shape .dz-shadow:has-text("Kit")');
+  await page.click('.dz-actions .btn.primary');
+  await settled();
+  check('and the kit’s again leaves nothing of them', !('brand' in ui()) && !('spacing' in (ui().tokens.theme || {})) && !Object.keys(ui().tokens.light).some((n) => n.startsWith('shadow-')));
+  // Icons: what marks each thing on the pages, lucide's or the app's own, each saved as it is chosen.
+  await page.click('.rail-link[href="#dz-icons"]');
+  const slotHow = (slot) => page.innerText(`.dz-slot[data-slot="${slot}"] .dz-slot-how`);
+  const slotIcon = (slot) => page.innerText(`.dz-slot[data-slot="${slot}"] .dz-slot-icon`);
+  const icons = () => ui().icons || {};
+  check('every icon is listed, model by model, then the domains and the notifications, with where it comes from',
+    (await slotHow('Order')) === 'set' && (await slotIcon('Order')) === 'Receipt' && (await slotHow('Order.pay')) === 'by default' && (await slotIcon('Order.pay')) === 'CreditCard'
+    && (await page.locator('.dz-slot-group[data-group="model:Order"] .dz-slot[data-slot^="Order.status="]').count()) === 3
+    && (await page.locator('.dz-slot-group[data-group="domains"] .dz-slot').count()) >= 1 && (await page.locator('.dz-slot-group[data-group="notifications"] .dz-slot').count()) >= 1);
+  await page.click('.dz-slot[data-slot="Order.pay"]');
+  await page.fill('.dz-slot-pick .ip-search', 'wallet');
+  await page.click('.dz-slot-pick .dz-icon-pick[data-icon-name="Wallet"]');
+  await settled();
+  check('an icon picked for an endpoint is written at once, and shown as set', icons()['Order.pay'] === 'Wallet' && (await slotHow('Order.pay')) === 'set' && (await slotIcon('Order.pay')) === 'Wallet' && (await page.locator('.dz-slot-pick').count()) === 0);
+  await page.click('.dz-slot[data-slot="Order.pay"]');
+  await page.fill('.dz-slot-pick .ip-search', 'Recipt');
+  await page.press('.dz-slot-pick .ip-search', 'Enter');
+  await page.waitForSelector('.ip-refused');
+  check('a name that is no icon is refused, with the nearest', (await page.innerText('.ip-refused')).includes('Did you mean `Receipt`?') && icons()['Order.pay'] === 'Wallet');
+  await page.click('.ip-near:has-text("Use Receipt")');
+  await settled();
+  check('which is taken at a click', icons()['Order.pay'] === 'Receipt');
+  await page.click('.dz-slot[data-slot="Order.pay"]');
+  await page.click('.dz-slot-pick button:has-text("Use the default")');
+  await settled();
+  check('“Use the default” gives it back the icon of its name', !('Order.pay' in icons()) && (await slotHow('Order.pay')) === 'by default' && (await slotIcon('Order.pay')) === 'CreditCard');
+  await page.click('.dz-slot.fixed[data-action="create"]');
+  const standard = await page.evaluate(() => tool('ui_icon', { slot: 'Order.create', icon: 'Star' }));
+  check('a standard action’s icon is shown as fixed, and cannot be changed', (await page.innerText('.dz-slot.fixed[data-action="create"] .dz-slot-how')) === 'fixed'
+    && (await page.locator('.dz-slot-pick').count()) === 0 && !standard.ok && JSON.stringify(standard).includes('is a standard action') && !('Order.create' in icons()));
+  // An icon of the app's own: an SVG brought in, named like lucide's.
+  const svgs = (name, body) => { const file = path.join(work, name); fs.writeFileSync(file, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">' + body + '</svg>'); return file; };
+  await page.click('.dz-slot[data-slot="Order.ship_paid"]');
+  await page.setInputFiles('.dz-slot-pick .ip-file', svgs('unsafe.svg', '<script>alert(1)</script><path d="M3 7h18"/>'));
+  await page.click('.ip-adding .btn.primary');
+  await page.waitForSelector('.ip-refused');
+  check('an SVG with a script in it is refused, and says why', (await page.innerText('.ip-refused')).includes('holds a script') && !has(shop, 'icons/Unsafe.svg'));
+  await page.setInputFiles('.dz-slot-pick .ip-file', svgs('crate.svg', '<path d="M3 7l9-4 9 4-9 4z"/><path d="M3 7v10l9 4 9-4V7"/>'));
+  await page.waitForSelector('.ip-adding .hint:has-text("crate.svg")');
+  check('an SVG chosen is named from its file', (await page.inputValue('.ip-name')) === 'Crate' && (await page.locator('.ip-refused').count()) === 0);
+  await page.fill('.ip-name', 'Receipt');
+  await page.click('.ip-adding .btn.primary');
+  await page.waitForSelector('.ip-refused');
+  check('a name lucide has is refused, with one that is free', await page.isVisible('.ip-near:has-text("Name it")') && !has(shop, 'icons/Receipt.svg'));
+  await page.fill('.ip-name', 'Crate');
+  await page.click('.ip-adding .btn.primary');
+  await page.waitForSelector('.dz-slot-pick .dz-icon-pick[data-icon-name="Crate"]');
+  check('an SVG added is kept in highlevel/icons/, and is there to pick', has(shop, 'icons/Crate.svg') && (await page.locator('.ip-adding').count()) === 0);
+  await page.click('.dz-slot-pick .dz-icon-pick[data-icon-name="Crate"]');
+  await settled();
+  check('and is picked like lucide’s', icons()['Order.ship_paid'] === 'Crate' && (await slotIcon('Order.ship_paid')) === 'Crate, yours');
+  await page.click('.ip-current[data-model="Customer"]');
+  await page.fill('.dz-pick-row .ip-search', 'UserRound');
+  await page.click('.dz-pick-row .dz-icon-pick[data-icon-name="UserRound"]');
+  await settled();
+  check('the pages’ table picks a model’s icon the same way', icons().Customer === 'UserRound' && (await page.innerText('.ip-current[data-model="Customer"]')).includes('UserRound'));
+  await page.click('.ip-current[data-model="Customer"]');
+  await page.fill('.dz-pick-row .ip-search', 'Users');
+  await page.click('.dz-pick-row .dz-icon-pick[data-icon-name="Users"]');
+  await settled();
+  await page.click('.rail-foot >> text=Storyboard');
+  await page.waitForSelector('#lane-Order');
+
+  // Pages: each page as its blocks, set from the catalog's props, drawn with what they read from sample records.
+  await page.click('.top .seg button:has-text("Pages")');
+  await page.waitForSelector('.pv-page .is-stat .pv-big');
+  const overview = () => entry(shop, 'pages/Overview.json');
+  const findBlock = (blocks, id) => {
+    for (const b of blocks || []) {
+      if (b.id === id) return b;
+      const inner = findBlock(b.blocks, id) || (b.tabs || []).map((t) => findBlock(t.blocks, id)).find(Boolean);
+      if (inner) return inner;
+    }
+    return null;
+  };
+  // Grids are named by where they are (grid, grid_2, …), not in the entry.
+  const thirdGrid = () => overview().blocks.filter((b) => b.type === 'grid')[2];
+  check('a page of its own opens with its blocks, and what they read', (await page.locator('.pg-row').count()) === 15 && /\d/.test(await page.innerText('.pv-block[data-block="revenue"] .pv-big')));
+  await page.click('.pv-block[data-block="sales"]');
+  check('a block chosen in the page is chosen in the outline', await page.isVisible('.pg-row.on[data-id="sales"]'));
+  await page.click('.pg-prop[data-prop="kind"] button:has-text("Area")');
+  await page.locator('.pg-prop[data-prop="title"] input').fill('Orders, day by day');
+  await page.click('.pg-prop[data-prop="icon"] .ip-current');
+  await page.fill('.pg-prop[data-prop="icon"] .ip-search', 'ChartColumn');
+  await page.click('.pg-prop[data-prop="icon"] .dz-icon-pick[data-icon-name="ChartColumn"]');
+  await page.click('.pg-commit');
+  await settled();
+  check('props set in the inspector are written to the page', findBlock(overview().blocks, 'sales').kind === 'area' && findBlock(overview().blocks, 'sales').title === 'Orders, day by day');
+  // The page is read again once it is saved: wait for the block to be drawn anew.
+  await page.waitForSelector('.pv-block[data-block="sales"] .pv-titled svg[data-icon="ChartColumn"]');
+  check('a block’s own icon is drawn beside its title, as the page will draw it', findBlock(overview().blocks, 'sales').icon === 'ChartColumn'
+    && (await page.innerText('.pv-block[data-block="sales"] .pv-titled')).includes('Orders, day by day'));
+  await page.click('.pv-seg.live button:has-text("90D")');
+  await page.waitForFunction(() => S.pg.data && S.pg.data.range === '90d');
+  check('the range above the page reads the blocks again', (await page.innerText('.pv-block[data-block="revenue"]')).includes('90 days before'));
+  await page.click('.pv-url');
+  check('clicking the page outside a block lets the block go', (await page.locator('.pg-row.on').count()) === 0);
+  await page.locator('.pg-row[data-id="goal"]').dragTo(page.locator('.pg-row[data-id="grid"]'), { targetPosition: { x: 40, y: 3 } });
+  await settled();
+  check('a block dragged in the outline moves there', overview().blocks[1].id === 'goal');
+  await page.click('.pg-add:has-text("Add into grid_3")');
+  await page.click('.pg-tile:has-text("Callout")');
+  await page.fill('.drawer .pg-prop[data-prop="title"] input', 'Large orders are checked by hand');
+  await page.click('.drawer-foot .btn.primary');
+  await settled();
+  await page.waitForSelector('.pg-row.on .pg-type:text-is("callout")');
+  check('a block is added from the palette, where it was asked for, and chosen', thirdGrid().blocks.some((b) => b.type === 'callout'));
+  await page.click('.pg-inspect button:has-text("Remove")');
+  await page.click('.pg-inspect button:has-text("Remove it")');
+  await settled();
+  check('and taken out again', !thirdGrid().blocks.some((b) => b.type === 'callout'));
+  await page.click('.pg-frame .sh-link:has-text("Orders")');
+  await page.waitForSelector('.pg-frame .sh-link.on:has-text("Orders")');
+  check('the page is drawn in the app’s sidebar, whose links open other pages', await page.evaluate(() => S.pg.name === 'Order.list'));
+  await page.waitForSelector('.pv-header h4 svg[data-icon="Receipt"]');
+  // The rows come a moment after the header: wait for them, then look.
+  await page.waitForSelector('.pv-badge[data-slot="Order.status=paid"] svg[data-icon="CircleCheck"]', { timeout: 10000 }).catch(() => {});
+  check('it draws the icons the pages will: the model’s in its header, an endpoint’s on its button, a value’s on its badge',
+    await page.isVisible('.pv-header .pv-btn:has-text("Ship paid") svg[data-icon="Crate"]') && (await page.locator('.pv-badge[data-slot="Order.status=paid"] svg[data-icon="CircleCheck"]').count()) > 0);
+  // The customer an order is for is shown by name, linked to the customer's page: clicked, the preview opens it.
+  await page.waitForSelector('.pv-page .pv-tr .pv-link', { timeout: 10000 }).catch(() => {});
+  const related = page.locator('.pv-page .pv-tr .pv-link').first();
+  const relatedTo = (await related.count()) ? await related.getAttribute('title') : '';
+  await shot('relation-link');
+  if (relatedTo) await related.click();
+  check('a relation shown by its record’s name links to that record’s page, which it opens',
+    /^\/customers\/\d+$/.test(relatedTo) && await page.evaluate((id) => S.pg.name === 'Customer.record' && S.pg.record === id, Number(relatedTo.split('/').pop())));
+  await page.waitForFunction(() => { const c = document.querySelector('.pg-frame .sh-crumbs'); return c && !c.innerText.includes('{'); }, null, { timeout: 5000 }).catch(() => {});
+  check('the bar above it says where it is, as the app does: the list, then the record by its name',
+    /^Customers\s*\/\s*[^{}/]+$/.test((await page.innerText('.pg-frame .sh-crumbs')).trim()));
+  await page.click('.pg-nav-switch');
+  check('and it can be drawn alone', (await page.locator('.pg-frame .sh').count()) === 0);
+  await page.click('.pg-nav-switch');
+  // Fields that hold more than a word: tags as chips, files as links, pairs and formatted text in their own controls.
+  await page.click('.pg-link[data-page="Product.list"]');
+  await page.waitForSelector('.pv-page .pv-tag');
+  check('a table shows tags as chips, a picture as a thumbnail, a file by its name, and formatted text as words',
+    (await page.locator('.pv-page .pv-tr .pv-tag').count()) > 0 && (await page.locator('.pv-page .pv-tr .pv-thumb').count()) > 0
+    && (await page.locator('.pv-page .pv-tr .pv-file-name').count()) > 0 && !(await page.innerText('.pv-page')).includes('<p>'));
+  await page.click('.pg-link[data-page="Product.record"]');
+  await page.waitForSelector('.pv-page .pv-tag.pick.on');
+  check('a form asks for them with their own controls', (await page.locator('.pv-page .pv-pairs .pv-input').count()) >= 2 && (await page.locator('.pv-page .pv-drop').count()) === 2 && (await page.locator('.pv-page .pv-tag.pick.on').count()) >= 1);
+  await page.click('.pg-link[data-page="Customer.list"]');
+  await page.waitForSelector('.pg-note');
+  await page.click('.pg-row[data-id="records"]');
+  await page.locator('.pg-prop[data-prop="per_page"] input').fill('10');
+  await page.click('.pg-commit');
+  await settled();
+  check('a model’s page is written out from its defaults at its first change', has(shop, 'domains/sales/pages/Customer.list.json') && findBlock(entry(shop, 'domains/sales/pages/Customer.list.json').blocks, 'records').per_page === 10);
+  await press('Reset to default');
+  await press('Put the defaults back?');
+  await settled();
+  await page.waitForSelector('.pg-note');
+  check('and given its defaults back', !has(shop, 'domains/sales/pages/Customer.list.json'));
+  await page.click('.rail-pages .rail-head .add');
+  await page.fill('.drawer [data-focus="new:name"]', 'Reports');
+  await page.click('.drawer .ip-current');
+  await page.fill('.drawer .ip-search', 'ChartPie');
+  await page.click('.drawer .dz-icon-pick[data-icon-name="ChartPie"]');
+  await page.click('.drawer-foot .btn.primary');
+  await settled();
+  await page.waitForSelector('.pg-title h1:text-is("Reports")');
+  check('a page is added with the icon picked for it, and opened', has(shop, 'pages/Reports.json') && entry(shop, 'pages/Reports.json').icon === 'ChartPie');
+  await shot('pages');
+  await press('Remove page');
+  await press('Remove Reports?');
+  await settled();
+  check('and removed', !has(shop, 'pages/Reports.json'));
+  await page.click('.top .seg button:has-text("Storyboard")');
+  await page.waitForSelector('#lane-Order');
+
+  // Review and apply.
+  await page.click('.top-end .btn >> nth=0');
+  await page.waitForSelector('.drawer-review');
+  await shot('review');
+  await page.click('.drawer-foot button');
+  await settled();
+  check('apply generates the code', fs.existsSync(path.join(shop, 'app', 'Models', 'Coupon.php')));
+  check('and nothing is left pending', (await page.innerText('.top-end .btn >> nth=0')).trim() === 'Applied');
+  check('the pages’ stylesheet lays the tokens over the kit’s', fs.readFileSync(path.join(shop, 'resources', 'css', 'highlevel.css'), 'utf8').includes('--primary: hsl(263.4 70% 50.4%);'));
+
+  // Once applied, a field the database could not take is refused as it is
+  // made, with the reason the plan would give...
+  await page.click('#lane-Customer .frame >> nth=0');
+  await press('+ Field');
+  await page.fill('.field-form input >> nth=0', 'nickname');
+  await press('Add field');
+  await page.waitForSelector('.refused');
+  check('a required field with no default is refused once the table exists', (await page.innerText('.refused')).includes('required but has no default')
+    && !entry(shop, 'domains/sales/models/Customer.json').fields.some((f) => f.name === 'nickname'));
+  check('beside the form, in the words of its tick boxes', await page.isVisible('.error-slot.near .refused') && /Tick “May be empty”/.test(await page.innerText('.refused')));
+  await shot('field-refused');
+  await press('Cancel');
+  // ...and one written by hand is a problem, never "Applied".
+  const customer = path.join(shop, 'highlevel', 'domains', 'sales', 'models', 'Customer.json');
+  const asItWas = fs.readFileSync(customer, 'utf8');
+  const edited = JSON.parse(asItWas);
+  edited.fields.push({ name: 'nickname', type: 'text' });
+  fs.writeFileSync(customer, JSON.stringify(edited, null, 2) + '\n');
+  await page.waitForSelector('.top-end .btn:text-is("Cannot apply")');
+  check('one written by hand is shown as the problem it is', (await page.innerText('.top-mid .pill >> nth=0')).includes('required but has no default'));
+  await page.click('.top-end .btn >> nth=0');
+  await page.waitForSelector('.drawer-review');
+  await shot('review-refused');
+  check('and the review never says everything is applied', !(await page.innerText('.drawer-review')).includes('Everything is applied'));
+  fs.writeFileSync(customer, asItWas);
+  await page.waitForSelector('.top-end .btn:text-is("Applied")');
+
+  // The agent: Claude Code, with Highlevel's operations as its tools.
+  await page.click('.agent-btn');
+  await page.waitForSelector('.agent-input');
+  await shot('agent-connected');
+  await page.fill('.agent-input', 'Add an optional phone number to Customer');
+  await press('Send');
+  await page.waitForSelector('.msg.note:has-text("Done")', { timeout: 30000 });
+  check('the agent changed the app through the operations', entry(shop, 'domains/sales/models/Customer.json').fields.some((f) => f.name === 'phone' && f.optional));
+  check('its tool call is shown', (await page.locator('.toolcall.ok').count()) >= 1);
+  await page.waitForSelector('#lane-Customer .fields:has-text("phone")');
+  check('and the storyboard follows', true);
+  await shot('agent');
+
+  // A generated file edited by hand: apply would be refused, and the header says so.
+  const controller = path.join(shop, 'app/Domains/Sales/Http/Controllers/Api/V1/OrderController.php');
+  const written = fs.readFileSync(controller, 'utf8');
+  fs.writeFileSync(controller, written + '// changed by hand\n');
+  await page.waitForSelector('.top-mid .pill.blocked');
+  const header = async () => (await page.innerText('.top-mid')) + ' | ' + (await page.innerText('.top-end'));
+  check('a file edited by hand blocks the apply, in the header', /Apply blocked/.test(await header()) && /edited by hand/.test(await header()));
+  check('which never says there are no problems, nor that it applies', !/No problems|Applying|Applied/.test(await header()));
+  await page.click('.top-end .btn >> nth=0');
+  await page.waitForSelector('.drawer-review .ways-on');
+  check('Review says why, and the ways on', /Apply is blocked/.test(await page.innerText('.drawer-review')) && await page.isVisible('.drawer-review button:has-text("Eject it")') && await page.isVisible('.drawer-review button:has-text("Overwrite it")'));
+  await shot('review-blocked');
+  await page.click('.drawer .close');
+  fs.writeFileSync(controller, written);
+  await page.waitForSelector('.top-mid .pill.blocked', { state: 'detached' });
+  check('put back, the agent’s change can be applied again', /Review and apply/.test(await header()) && /No problems/.test(await header()));
+  // A generated base under a class of yours: the change can go into that class, and ejecting it takes --base.
+  const base = 'app/Highlevel/Generated/Domains/Sales/Models/Customer.php';
+  fs.appendFileSync(path.join(shop, base), '// changed by hand\n');
+  await page.waitForSelector('.top-mid .pill.blocked');
+  await page.click('.top-end .btn >> nth=0');
+  await page.waitForSelector('.drawer-review .ways-on');
+  check('a base edited by hand offers the class of yours over it', (await page.innerText('.drawer-review .ways-on')).includes('app/Domains/Sales/Models/Customer.php, the class of yours over it'));
+  check('and ejects it as `eject --base` does', (await page.getAttribute('.drawer-review button:has-text("Eject it")', 'title')) === 'highlevel eject ' + base + ' --base');
+  await press('Eject it');
+  await page.waitForSelector('.ask');
+  check('ejecting asks first, in the console’s own dialog', (await page.innerText('.ask')).includes('Eject ' + base + '?') && (await page.innerText('.ask')).includes('stops following them'));
+  await page.click('.ask button:has-text("Eject it")');
+  await page.waitForSelector('.top-mid .pill.blocked', { state: 'detached' });
+  check('which is not refused: the base is ejected, and apply is no longer blocked', base in (entry(shop, 'state/files.json').ejected || {}) &&/Review and apply/.test(await header()));
+  await page.click('.drawer .close');
+
+  console.log('Under highlevel dev: what it applies, and what it is refused');
+  const live = path.join(work, 'live');
+  fs.cpSync(path.join(repo, 'examples', 'shop'), live, { recursive: true });
+  fs.writeFileSync(path.join(live, 'artisan'), '');
+  // A stand-in for PHP: `artisan serve` waits to be stopped, and the rest
+  // succeed; `migrate` fails as Laravel's does while `migrate-fails` is there.
+  const php = path.join(work, 'bin');
+  fs.mkdirSync(php);
+  fs.writeFileSync(path.join(php, 'php'), '#!/bin/sh\ncase "$*" in *serve*) exec sleep 300;; esac\ncase "$*" in *migrate*) if [ -f migrate-fails ]; then cat migrate-fails; exit 1; fi;; esac\nexit 0\n', { mode: 0o755 });
+  const dev = await devIn(live, { PATH: php + path.delimiter + process.env.PATH });
+  await page.goto(dev.url);
+  await page.waitForSelector('.top-end .btn:text-is("Applied")');
+  const liveController = path.join(live, 'app/Domains/Sales/Http/Controllers/Api/V1/OrderController.php');
+  fs.appendFileSync(liveController, '// changed by hand\n');
+  await page.waitForSelector('.top-mid .pill.blocked');
+  // A change to the entries: `dev` applies it at once, and is refused.
+  const liveCustomer = path.join(live, 'highlevel', 'domains', 'sales', 'models', 'Customer.json');
+  const customerWas = fs.readFileSync(liveCustomer, 'utf8');
+  const nickname = JSON.parse(customerWas);
+  nickname.fields.push({ name: 'nickname', type: 'text', optional: true });
+  fs.writeFileSync(liveCustomer, JSON.stringify(nickname, null, 2) + '\n');
+  await page.waitForSelector('.top-mid .pill.blocked:has-text("Not applied")', { timeout: 20000 });
+  check('dev’s refused apply is shown as not applied', /Not applied/.test(await header()) && /edited by hand/.test(await header()) && /Blocked/.test(await header()));
+  check('never as applying, nor as no problems', !/No problems|Applying|Applied/.test(await header()));
+  await page.click('.top-end .btn >> nth=0');
+  await page.waitForSelector('.drawer-review .ways-on');
+  check('Review says the last apply was refused, and what it said', /The last apply was refused/.test(await page.innerText('.drawer-review')) && (await page.textContent('.drawer-review .said-text')).includes('OrderController.php'));
+  await press('Show the difference');
+  await page.waitForSelector('.drawer-review pre.diff');
+  check('the difference is the change made by hand', (await page.$$eval('.drawer-review pre.diff .add', (lines) => lines.map((l) => l.textContent).join(''))).includes('+// changed by hand'));
+  await shot('dev-refused');
+  // Overwriting asks first, in the console's own dialog, which the keyboard answers.
+  await press('Overwrite it');
+  await page.waitForSelector('.ask');
+  check('overwriting asks first, in the console’s own dialog', (await page.innerText('.ask')).includes('with what Highlevel writes?') && (await page.innerText('.ask')).includes('The changes made by hand are lost.'));
+  check('with focus on the button that overwrites', await page.evaluate(() => !!(document.activeElement && document.activeElement.closest('.ask') && document.activeElement.textContent === 'Overwrite it')));
+  await shot('dev-overwrite-asks');
+  await page.keyboard.press('Tab');
+  check('Tab keeps focus inside it', await page.evaluate(() => !!(document.activeElement && document.activeElement.closest('.ask'))));
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.ask', { state: 'detached' });
+  check('Escape answers no: nothing is overwritten, and Review stays open', fs.readFileSync(liveController, 'utf8').includes('changed by hand') && await page.isVisible('.drawer-review') && await page.isVisible('.top-mid .pill.blocked'));
+  await press('Overwrite it');
+  await page.waitForSelector('.ask');
+  await page.keyboard.press('Enter');
+  await page.waitForSelector('.top-end .btn:text-is("Applied")', { timeout: 20000 });
+  check('Enter answers yes: overwritten, the change is applied', !fs.readFileSync(liveController, 'utf8').includes('changed by hand') && !(await page.isVisible('.top-mid .pill.blocked')));
+  await page.waitForSelector('.drawer-review :text("The database was migrated.")');
+  const done = await page.innerText('.drawer-review');
+  check('Done says the database was migrated, and never to migrate it', done.includes('The database was migrated.') && !done.includes('php artisan migrate'));
+  await shot('dev-overwritten');
+  const told = dev.said().match(/apply \| Applied from the console's Review: .*/);
+  check('and dev says so in its terminal: ' + (told ? told[0] : 'nothing'), !!told);
+  // A change that loses data: `dev` waits for consent, and Review asks for it.
+  fs.writeFileSync(liveCustomer, customerWas);
+  await page.waitForSelector('.top-mid .pill.blocked:has-text("Not applied")', { timeout: 20000 });
+  check('a change that loses data is not applied, and the header says why', /lose data/.test(await header()) && !/No problems|Applying|Applied/.test(await header()));
+  await page.click('.top-end .btn >> nth=0');
+  await page.waitForSelector('.drawer-review .ways-on');
+  check('Review asks for the consent dev was not given', /Tick “Drop the tables and columns listed…”/.test(await page.innerText('.drawer-review .ways-on')));
+  await page.check('.drawer-review label:has-text("Drop the tables and columns listed") input');
+  await press('Apply again');
+  await page.waitForSelector('.top-end .btn:text-is("Applied")', { timeout: 20000 });
+  check('ticked, it is applied', !(await page.isVisible('.top-mid .pill.blocked')));
+  await page.click('.drawer .close');
+
+  // A migration that fails after an apply: the code is applied, the database is not.
+  fs.writeFileSync(path.join(live, 'migrate-fails'), [
+    '', '   INFO  Running migrations.  ', '',
+    '  2026_01_01_000003_highlevel_batch_3 ................................ 3.41ms FAIL', '',
+    '   Illuminate\\Database\\QueryException ', '',
+    '  SQLSTATE[HY000]: General error: 1 duplicate column name: nickname (Connection: sqlite, SQL: alter table "customers" add column "nickname" varchar)', '',
+    '  at vendor/laravel/framework/src/Illuminate/Database/Connection.php:825',
+    '    821▕                     $this->getName(), $query, $this->prepareBindings($bindings), $e',
+    '  ➜ 825▕             throw new QueryException(', '',
+    '      +9 vendor frames ', '  10  database/migrations/2026_01_01_000003_highlevel_batch_3.php:14', '',
+  ].join('\n'));
+  fs.writeFileSync(liveCustomer, JSON.stringify(nickname, null, 2) + '\n');
+  await page.waitForSelector('.top-mid .pill.unmigrated', { timeout: 20000 });
+  check('a migration that fails is shown in the header, with the migrator’s message', /Not migrated/.test(await header()) && /duplicate column name: nickname/.test(await header()) && /Migration failed/.test(await header()));
+  check('never as applied, nor as no problems', !/No problems|Applying|Applied/.test(await header()));
+  await page.click('.top-end .btn >> nth=0');
+  await page.waitForSelector('.drawer-review .ways-on');
+  const review = await page.innerText('.drawer-review');
+  check('Review says the migration failed after dev applied the change', /The migration failed/.test(review) && /highlevel dev applied the change, then php artisan migrate failed/.test(review));
+  check('and never that everything is applied', !review.includes('Everything is applied'));
+  const migrator = await page.textContent('.drawer-review .said-text');
+  check('with what the migrator said, trimmed to what failed and why',
+    migrator.includes('2026_01_01_000003_highlevel_batch_3 3.41ms FAIL') && migrator.includes('SQLSTATE[HY000]') && !/Connection\.php|vendor frames|INFO|\.\.\.\./.test(migrator));
+  check('and the ways on: migrate again once the cause is put right, or change the entries',
+    await page.isVisible('.drawer-review button:has-text("Migrate again")') && /Or change the entries/.test(review) && /php artisan migrate/.test(review));
+  check('dev’s terminal says the same, and names the way on', /db +\| The migration failed: the code is applied, and the database is not up to date with it\.\ndb +\| Put the cause right, then run `php artisan migrate` \(Migrate again in the console's Review, http/.test(dev.said()));
+  await shot('dev-migration-failed');
+  await press('Migrate again');
+  await page.waitForSelector('.refused');
+  check('migrated again before the cause is put right, it fails again, and says why', (await page.innerText('.refused')).includes('duplicate column name') && await page.isVisible('.top-mid .pill.unmigrated'));
+  fs.rmSync(path.join(live, 'migrate-fails'));
+  await press('Migrate again');
+  await page.waitForSelector('.top-mid .pill.unmigrated', { state: 'detached' });
+  check('once it is, Migrate again brings the database up to date, and the header says so', /No problems/.test(await header()) && /Applied/.test(await header()));
+  check('as dev’s terminal does', /db +\| Migrating again, as the console's Review asked\./.test(dev.said()));
+  await page.goto('about:blank');
+  await dev.stop();
+
+  check('the page logged no errors: ' + errors.join(' | '), errors.length === 0);
+  await browser.close();
+  fs.rmSync(work, { recursive: true, force: true });
+}
+
+main()
+  .then(() => { console.log('The console works.'); })
+  .catch(async (e) => {
+    console.error(e.message);
+    process.exitCode = 1;
+    if (shots && global.failedPage) await global.failedPage.screenshot({ path: path.join(shots, 'failed.png') }).catch(() => {});
+  })
+  .finally(() => { started.forEach((c) => c.kill()); setTimeout(() => process.exit(), 200); });

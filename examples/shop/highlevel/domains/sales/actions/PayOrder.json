@@ -1,0 +1,63 @@
+{
+  "kind": "action",
+  "name": "PayOrder",
+  "domain": "Sales",
+  "params": [
+    {"name": "order", "type": "Order"}
+  ],
+  "returns": {"type": "Order"},
+  "steps": [
+    {
+      "fail": {"text": "Order {order.number} is not a draft."},
+      "status": 409,
+      "when": {"call": "is.not", "args": [{"call": "is.equal", "args": ["$order.status", "draft"]}]}
+    },
+    {"count": "OrderItem", "where": {"order": "$order"}, "as": "lines"},
+    {
+      "fail": "An order with nothing on it cannot be paid.",
+      "when": {"call": "is.equal", "args": ["$lines", 0]}
+    },
+    {"update": "$order", "set": {"status": "paid"}},
+    {"notify": "$order.customer", "with": "OrderPaid", "args": ["$order"]},
+    {"dispatch": "SendReceipt", "args": ["$order"]},
+    {"return": "$order"}
+  ],
+  "tests": [
+    {
+      "name": "a draft with a line is paid",
+      "given": {"order": 1},
+      "records": {
+        "Order": [
+          {"id": 1, "status": "draft", "number": "A-1"}
+        ],
+        "OrderItem": [
+          {"order": 1}
+        ]
+      },
+      "expect": {
+        "returns": {"status": "paid"},
+        "records": {"Order": [{"id": 1, "status": "paid"}]},
+        "tells": ["OrderPaid"],
+        "starts": ["SendReceipt"]
+      }
+    },
+    {
+      "name": "an order that is already paid is refused",
+      "given": {"order": 1},
+      "records": {"Order": [{"id": 1, "status": "paid", "number": "A-1"}]},
+      "expect": {
+        "fails": "Order A-1 is not a draft.",
+        "status": 409,
+        "records": {"Order": [{"id": 1, "status": "paid"}]},
+        "tells": [],
+        "starts": []
+      }
+    },
+    {
+      "name": "an order with nothing on it cannot be paid",
+      "given": {"order": 1},
+      "records": {"Order": [{"id": 1, "status": "draft"}], "OrderItem": []},
+      "expect": {"fails": "An order with nothing on it cannot be paid.", "tells": []}
+    }
+  ]
+}

@@ -1,0 +1,725 @@
+//! The first run: `new`, `init`, `doctor`, `target`, and what `apply` says
+//! is left to do. The programs `new` runs (Composer, npm, npx, PHP, Go, the
+//! Laravel CLI) are stood in for by scripts that note how they were called
+//! and make what the real ones would, so that nothing is downloaded.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+fn run_in(dir: &Path, args: &[&str], path: Option<&str>) -> Run {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_highlevel"));
+    command.arg("-C").arg(dir).args(args);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let output = command.output().expect("the binary runs");
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&output.stdout).to_string(),
+        err: String::from_utf8_lossy(&output.stderr).to_string(),
+    }
+}
+
+fn highlevel(dir: &Path, args: &[&str]) -> Run {
+    run_in(dir, args, None)
+}
+
+fn json(run: &Run) -> serde_json::Value {
+    serde_json::from_str(&run.out).unwrap_or_else(|e| panic!("not JSON ({e}): {}{}", run.out, run.err))
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("first-run").join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn write(dir: &Path, files: &[(&str, &str)]) {
+    for (path, text) in files {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+/// The files of a go-react kit that matter to Highlevel.
+const GO_KIT: &[(&str, &str)] = &[
+    ("go.mod", "module app\n\ngo 1.27\n\nrequire go.laravel.com v0.2.0\n"),
+    ("package.json", "{\"dependencies\": {\"@ui-sdk/react\": \"^0.1.0\"}}"),
+    ("resources/js/app.tsx", "createInertiaApp({});\n"),
+    (".env.example", "APP_KEY=\nDATABASE_URL=postgres://postgres@127.0.0.1/laravel\n"),
+];
+
+#[test]
+fn init_finds_the_kit_and_its_language() {
+    let go = folder("init-go");
+    write(&go, GO_KIT);
+    let init = highlevel(&go, &["init"]);
+    assert_eq!(init.code, 0, "{}", init.err);
+    assert!(init.out.contains("highlevel/.gitignore"), "{}", init.out);
+    assert!(init.out.contains("Found the go-react kit here, so the app is generated in go."), "{}", init.out);
+    assert!(init.out.contains("highlevel add ui"), "{}", init.out);
+    let app: serde_json::Value = serde_json::from_str(&fs::read_to_string(go.join("highlevel/app.json")).unwrap()).unwrap();
+    assert_eq!(app["targets"], serde_json::json!(["go"]));
+
+    // Asked for: the language given, and a word that the folder holds another.
+    let rust = folder("init-rust");
+    write(&rust, GO_KIT);
+    let init = highlevel(&rust, &["init", "--lang", "rust"]);
+    assert_eq!(init.code, 0, "{}", init.err);
+    assert!(init.out.contains("the rust code needs the rust-react kit around it"), "{}", init.out);
+    assert_eq!(highlevel(&folder("init-cobol"), &["init", "--lang", "cobol"]).code, 1);
+
+    // An empty folder: PHP, and how to make the app.
+    let empty = folder("init-empty");
+    let init = highlevel(&empty, &["init"]);
+    assert!(init.out.contains("This folder holds no app yet"), "{}", init.out);
+    assert!(init.out.contains("`highlevel new init-empty`, run in the folder above, makes the app from the php-react kit around these entries."), "{}", init.out);
+}
+
+#[test]
+fn an_agent_starts_the_project_in_the_kits_language() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let dir = folder("mcp-init");
+    write(&dir, GO_KIT);
+    let calls = [
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"init","arguments":{"lang":"rust"}}}"#,
+    ];
+    let mut child = Command::new(env!("CARGO_BIN_EXE_highlevel"))
+        .arg("-C")
+        .arg(&dir)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(format!("{}\n", calls.join("\n")).as_bytes()).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let said: serde_json::Value = serde_json::from_str(String::from_utf8_lossy(&output.stdout).lines().last().unwrap()).unwrap();
+    let result = &said["result"];
+    assert_eq!(result["isError"], false, "{said}");
+    // The language asked for, over the kit's own.
+    let app: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("highlevel/app.json")).unwrap()).unwrap();
+    assert_eq!(app["targets"], serde_json::json!(["rust"]));
+    // Each suggestion is a tool call, the pages among them.
+    let next = result["structuredContent"]["next"].as_array().unwrap();
+    assert!(next.iter().any(|n| n == "add_ui"), "{said}");
+    let text = result["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("  add_ui   the app's own pages, on the kit"), "{text}");
+}
+
+#[test]
+fn targets_are_added_and_removed_by_command() {
+    let dir = folder("targets");
+    assert_eq!(highlevel(&dir, &["init"]).code, 0);
+    let refused = highlevel(&dir, &["plan", "--lang", "go"]);
+    assert!(refused.err.contains("`highlevel target add go`"), "{}", refused.err);
+    let added = highlevel(&dir, &["target", "add", "go"]);
+    assert_eq!(added.code, 0, "{}", added.err);
+    assert!(added.out.contains("highlevel apply --lang go"), "{}", added.out);
+    let app: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("highlevel/app.json")).unwrap()).unwrap();
+    assert_eq!(app["targets"], serde_json::json!(["php", "go"]));
+    assert_eq!(highlevel(&dir, &["plan", "--lang", "go"]).code, 0);
+    assert_ne!(highlevel(&dir, &["target", "add", "go"]).code, 0);
+    assert_ne!(highlevel(&dir, &["target", "add", "cobol"]).code, 0);
+    assert_eq!(highlevel(&dir, &["target", "remove", "php"]).code, 0);
+    let only = highlevel(&dir, &["target", "remove", "go"]);
+    assert_ne!(only.code, 0);
+    assert!(only.err.contains("only target"), "{}", only.err);
+}
+
+/// A tip is said once in a project's life, and a standing step once, when it
+/// first arises; migrating is said with each change to the schema.
+#[test]
+fn next_lines_are_said_once_but_migrating() {
+    let dir = folder("next-go");
+    write(&dir, &[("go.mod", "module shop\n\ngo 1.27\n\nrequire go.laravel.com v0.2.0\n"), ("package.json", "{}")]);
+    assert_eq!(highlevel(&dir, &["init"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "model", "Order", "total:money"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "policy", "Order", "list,show=authenticated"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "resource", "Order", "--only", "list,show"]).code, 0);
+    let first = highlevel(&dir, &["apply"]);
+    assert_eq!(first.code, 0, "{}", first.err);
+    for line in ["Next: Run `go run . migrate`", "Next: Run `highlevel conform --lang go`", "Next: Run `npm install`."] {
+        assert!(first.out.contains(line), "{line} in {}", first.out);
+    }
+    assert_eq!(highlevel(&dir, &["add", "field", "Order", "note:text?"]).code, 0);
+    let again = highlevel(&dir, &["apply"]);
+    assert_eq!(again.code, 0, "{}", again.err);
+    assert!(again.out.contains("Next: Run `go run . migrate`"), "{}", again.out);
+    assert!(!again.out.contains("conform") && !again.out.contains("npm install"), "{}", again.out);
+}
+
+#[test]
+fn apply_writes_into_an_app_unless_told_otherwise() {
+    let dir = folder("no-app");
+    assert_eq!(highlevel(&dir, &["init"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "model", "Order", "total:money"]).code, 0);
+    let refused = highlevel(&dir, &["apply"]);
+    assert_eq!(refused.code, 1);
+    assert!(refused.err.contains("holds no php app") && refused.err.contains("--no-app"), "{}", refused.err);
+    assert!(!dir.join("app").exists());
+    assert!(!dir.join("highlevel/state").exists());
+    let refused = json(&highlevel(&dir, &["--json", "apply"]));
+    assert_eq!(refused["ok"], false);
+
+    // Told, it writes; and from then on it is the app's code, applied as it changes.
+    let applied = highlevel(&dir, &["apply", "--no-app"]);
+    assert_eq!(applied.code, 0, "{}", applied.err);
+    assert!(applied.out.contains("Next: This folder holds no app") && applied.out.contains("Run `highlevel new no-app` in the folder above"), "{}", applied.out);
+    // With no app, there is nothing to migrate or build.
+    assert!(!applied.out.contains("php artisan migrate"), "{}", applied.out);
+    assert_eq!(highlevel(&dir, &["add", "field", "Order", "note:text?"]).code, 0);
+    let again = highlevel(&dir, &["apply"]);
+    assert_eq!(again.code, 0, "{}", again.err);
+    // The standing step was said once.
+    assert!(!again.out.contains("Next: This folder holds no app"), "{}", again.out);
+    assert!(again.out.contains("1 step that an earlier apply listed is still to do: `highlevel doctor` lists it"), "{}", again.out);
+    assert!(!again.out.contains("php artisan migrate"), "{}", again.out);
+    // A machine is told everything each time.
+    let told = json(&highlevel(&dir, &["--json", "apply"]));
+    assert!(told["next"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().starts_with("This folder holds no app")), "{told}");
+}
+
+#[test]
+fn doctor_lists_what_the_app_needs_with_the_line_for_each() {
+    // No entries yet: the folder and the toolchain are still looked at.
+    let bare = folder("doctor-bare");
+    let said = highlevel(&bare, &["doctor"]);
+    assert_eq!(said.code, 1);
+    assert!(said.out.contains("✗ An app, with Highlevel's entries in highlevel/") && said.out.contains("Run `highlevel new <name>`: it makes ./<name>"), "{}", said.out);
+    assert!(said.out.contains("run `highlevel init` in its folder instead") && !said.out.contains("A Laravel app in this folder"), "{}", said.out);
+
+    // A Laravel app with a token API, a search and a second database.
+    let dir = folder("doctor-php");
+    write(
+        &dir,
+        &[
+            ("artisan", ""),
+            ("composer.json", "{\"require\": {\"php\": \"^8.3\"}}"),
+            (".env", "APP_KEY=base64:x\n"),
+            ("app/Models/User.php", "<?php\n\nclass User extends Authenticatable\n{\n    use HasFactory, Notifiable;\n}\n"),
+        ],
+    );
+    assert_eq!(highlevel(&dir, &["init"]).code, 0);
+    write(
+        &dir,
+        &[("highlevel/app.json", r#"{"kind": "app", "name": "shop", "targets": ["php"], "connections": {"default": "sqlite", "analytics": "sqlite"}, "primitives": {"queue": "database", "search": "meilisearch"}, "apis": [{"version": "v1", "auth": "token"}]}"#)],
+    );
+    assert_eq!(highlevel(&dir, &["add", "model", "Order", "number:text"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "search", "Order", "number"]).code, 0, "{}", highlevel(&dir, &["check"]).err);
+
+    let said = json(&highlevel(&dir, &["--json", "doctor"]));
+    assert_eq!(said["ok"], false);
+    let items = said["languages"][0]["items"].as_array().unwrap();
+    let item = |key: &str| items.iter().find(|i| i["key"] == key).cloned().unwrap_or_else(|| panic!("no {key} in {items:?}"));
+    assert_eq!(item("php.app")["state"], "done");
+    assert_eq!(item("php.sanctum")["fix"], "Run `php artisan install:api` to add Laravel Sanctum: the API uses token auth.");
+    assert!(item("php.tokens")["fix"].as_str().unwrap().contains("read `use HasApiTokens, HasFactory, Notifiable;`"), "{}", item("php.tokens"));
+    assert!(item("php.scout")["fix"].as_str().unwrap().contains("composer require laravel/scout"));
+    assert!(item("php.meilisearch")["fix"].as_str().unwrap().contains("composer require meilisearch/meilisearch-php"));
+    assert!(item("php.scout_env")["fix"].as_str().unwrap().contains("`SCOUT_DRIVER=meilisearch`"));
+    assert!(item("php.db.analytics")["fix"].as_str().unwrap().contains("touch database/analytics.sqlite"));
+    assert_eq!(item("php.toolchain")["state"], "done");
+
+    // Each step done, it passes.
+    write(
+        &dir,
+        &[
+            ("composer.json", "{\"require\": {\"php\": \"^8.3\", \"laravel/sanctum\": \"^4\", \"laravel/scout\": \"^11\", \"meilisearch/meilisearch-php\": \"^1\"}}"),
+            ("vendor/autoload.php", ""),
+            (".env", "APP_KEY=base64:x\nSCOUT_DRIVER=meilisearch\nMEILISEARCH_HOST=http://127.0.0.1:7700\n"),
+            ("database/analytics.sqlite", ""),
+            ("app/Models/User.php", "<?php\n\nclass User extends Authenticatable\n{\n    use HasApiTokens, HasFactory, Notifiable;\n}\n"),
+        ],
+    );
+    let bin = fake_bin(
+        &dir,
+        &[("php", "case \"$*\" in *migrate:status*) echo '  2026_01_01_000001_create_orders ... [1] Ran';; *) echo 8.3.6;; esac"), ("composer", "echo 'Composer version 2.8.0'")],
+    );
+    let said = run_in(&dir, &["doctor"], Some(&with_path(&bin)));
+    assert_eq!(said.code, 0, "{}{}", said.out, said.err);
+    assert!(said.out.contains("Everything the app needs around its code is in place."), "{}", said.out);
+}
+
+#[test]
+fn doctor_and_status_speak_the_apps_language() {
+    let dir = folder("doctor-go");
+    write(&dir, GO_KIT);
+    assert_eq!(highlevel(&dir, &["init"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "model", "Order", "total:money"]).code, 0);
+    let plan = highlevel(&dir, &["plan"]);
+    assert!(plan.out.contains("`go run . migrate` runs it"), "{}", plan.out);
+
+    let said = json(&highlevel(&dir, &["--json", "doctor"]));
+    let items = said["languages"][0]["items"].as_array().unwrap();
+    let item = |key: &str| items.iter().find(|i| i["key"] == key).cloned().unwrap_or_else(|| panic!("no {key} in {items:?}"));
+    assert_eq!(item("go.app")["state"], "done");
+    assert!(item("go.env")["fix"].as_str().unwrap().contains("go run . key:generate"));
+    write(&dir, &[(".env", "APP_KEY=x\nDATABASE_URL=postgres://postgres@127.0.0.1/laravel\n")]);
+    let said = json(&highlevel(&dir, &["--json", "doctor"]));
+    let items = said["languages"][0]["items"].as_array().unwrap();
+    let database = items.iter().find(|i| i["key"] == "go.database").unwrap();
+    assert_eq!(database["fix"], "Set `DATABASE_URL=sqlite:database/database.sqlite` in .env: the app's default connection is SQLite.");
+
+    // Once the code is written, go.mod is to list the driver it imports.
+    let applied = highlevel(&dir, &["apply", "--allow-stubs"]);
+    assert_eq!(applied.code, 0, "{}", applied.err);
+    assert!(applied.out.contains("Next: Run `go mod tidy`"), "{}", applied.out);
+    assert!(applied.out.contains("Next: Run `go run . migrate` to apply the schema changes."), "{}", applied.out);
+
+    // Once the app can run, its own `migrate:status` says what has not run.
+    write(
+        &dir,
+        &[
+            (".env", "APP_KEY=x\nDATABASE_URL=sqlite:database/database.sqlite\n"),
+            ("database/database.sqlite", ""),
+            ("go.mod", "module app\n\ngo 1.27\n\nrequire (\n\tgo.laravel.com v0.2.0\n\tmodernc.org/sqlite v1.40.0\n)\n"),
+        ],
+    );
+    let table = "Migration                             Batch  Status\n0001_01_01_000000_create_users_table  1      ran\n2026_01_01_000001_highlevel_batch_1          pending\n2026_01_01_000002_highlevel_batch_2          pending, out of order\n";
+    let migrate = |status: &str| {
+        let go = format!("case \"$*\" in \"env GOVERSION\") echo go1.27.0;; \"env GOTOOLCHAIN\") echo auto;; \"run . migrate:status\") {status};; esac");
+        let bin = fake_bin(&dir, &[("go", go.as_str())]);
+        let said = json(&run_in(&dir, &["--json", "doctor"], Some(&with_path(&bin))));
+        said["languages"][0]["items"].as_array().unwrap().iter().find(|i| i["key"] == "go.migrate").cloned().unwrap()
+    };
+    let pending = migrate(&format!("printf '{table}'"));
+    assert_eq!(pending["state"], "todo", "{pending}");
+    assert_eq!(pending["fix"], "Run `go run . migrate`: 2 migrations are not run yet.");
+    assert_eq!(migrate("echo '0001_01_01_000000_create_users_table  1  ran'")["state"], "done");
+    let broken = migrate("echo '# app/models' >&2; echo 'models/order_gen.go:3:2: undefined: Money' >&2; exit 1");
+    assert_eq!(broken["state"], "unknown");
+    assert_eq!(broken["fix"], "Not checked: `go run . migrate:status` said: models/order_gen.go:3:2: undefined: Money");
+
+    let status = highlevel(&dir, &["status"]);
+    assert!(status.out.contains("Go app in this folder          yes: the go-react kit"), "{}", status.out);
+    assert!(status.out.contains("wired into bootstrap/app.go"), "{}", status.out);
+    assert!(!status.out.contains("Laravel app in this folder"), "{}", status.out);
+}
+
+#[test]
+fn add_ui_says_when_the_kit_is_not_there() {
+    // No app at all: said when the pages are turned on, not after `apply` writes them.
+    let bare = folder("ui-no-app");
+    assert_eq!(highlevel(&bare, &["init"]).code, 0);
+    assert_eq!(highlevel(&bare, &["add", "api", "v1"]).code, 0);
+    let added = highlevel(&bare, &["add", "ui"]);
+    assert_eq!(added.code, 0, "{}", added.err);
+    assert!(added.out.contains("Note: There is no starter kit here (resources/js/app.tsx is missing), and the pages are drawn into one"), "{}", added.out);
+    assert!(added.out.contains("Run `highlevel new ui-no-app` in the folder above: it makes the app from the php-react kit around these entries."), "{}", added.out);
+    assert!(added.out.contains("`highlevel doctor` checks it again."), "{}", added.out);
+
+    // The kit, without the UI SDK's components: the command that adds them.
+    let go = folder("ui-no-components");
+    write(&go, GO_KIT);
+    write(&go, &[("package.json", "{\"dependencies\": {\"react\": \"^19.0.0\"}}")]);
+    assert_eq!(highlevel(&go, &["init"]).code, 0);
+    assert_eq!(highlevel(&go, &["add", "api", "v1"]).code, 0);
+    let added = highlevel(&go, &["add", "ui"]);
+    assert!(added.out.contains("Run `npx shadcn add shadcn/laravel-starter-kits/go-react` to add them"), "{}", added.out);
+
+    // With them, nothing to say.
+    write(&go, GO_KIT);
+    assert_eq!(highlevel(&go, &["remove", "ui"]).code, 0);
+    let added = highlevel(&go, &["add", "ui"]);
+    assert!(!added.out.contains("Note:"), "{}", added.out);
+}
+
+#[test]
+fn go_pages_compile_before_the_first_model() {
+    // `highlevel new` turns the pages on before there is a model: the shared
+    // handlers then use neither the models nor the page helpers, and Go
+    // refuses an import that is not used.
+    let dir = folder("go-no-models");
+    write(&dir, GO_KIT);
+    assert_eq!(highlevel(&dir, &["init"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "api", "v1"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "ui"]).code, 0);
+    let applied = highlevel(&dir, &["apply"]);
+    assert_eq!(applied.code, 0, "{}{}", applied.out, applied.err);
+    let shared = fs::read_to_string(dir.join("handlers/web/shared/shared_gen.go")).unwrap();
+    assert!(!shared.contains("\"app/models\"") && !shared.contains("\"app/internal/highlevel\""), "{shared}");
+
+    // With a model whose pages choose a user, the same file takes both again.
+    assert_eq!(highlevel(&dir, &["add", "model", "Order", "total:money", "owner:User"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "policy", "Order", "list,show,create,update=authenticated"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "resource", "Order", "--only", "list,show,create,update"]).code, 0);
+    let applied = highlevel(&dir, &["apply", "--allow-stubs"]);
+    assert_eq!(applied.code, 0, "{}{}", applied.out, applied.err);
+    let shared = fs::read_to_string(dir.join("handlers/web/shared/shared_gen.go")).unwrap();
+    assert!(shared.contains("\"app/models\"") && shared.contains("\"app/internal/highlevel\""), "{shared}");
+}
+
+#[test]
+fn rust_models_are_exported_from_the_first_model_on() {
+    // Before the app has a model of its own, the kit's models/mod.rs is given
+    // the module and no export: Rust warns of an import that brings in nothing.
+    let dir = folder("rust-no-models");
+    write(&dir, &[
+        ("Cargo.toml", "[package]\nname = \"app\"\n\n[dependencies]\nlaravel-rust = \"0.2\"\n"),
+        ("src/lib.rs", "pub mod models;\n"),
+        ("src/models/mod.rs", "mod user;\n\npub use user::{User, UserFactory};\n"),
+    ]);
+    assert_eq!(highlevel(&dir, &["init"]).code, 0);
+    assert_eq!(highlevel(&dir, &["add", "api", "v1"]).code, 0);
+    let applied = highlevel(&dir, &["apply"]);
+    assert_eq!(applied.code, 0, "{}{}", applied.out, applied.err);
+    let models = fs::read_to_string(dir.join("src/models/mod.rs")).unwrap();
+    assert_eq!(models, "mod highlevel;\nmod user;\n\npub use user::{User, UserFactory};\n");
+
+    assert_eq!(highlevel(&dir, &["add", "model", "Order", "total:money"]).code, 0);
+    let applied = highlevel(&dir, &["apply", "--allow-stubs"]);
+    assert_eq!(applied.code, 0, "{}{}", applied.out, applied.err);
+    let models = fs::read_to_string(dir.join("src/models/mod.rs")).unwrap();
+    assert_eq!(models, "mod highlevel;\nmod user;\n\npub use highlevel::*;\npub use user::{User, UserFactory};\n");
+}
+
+#[cfg(unix)]
+fn fake_bin(dir: &Path, programs: &[(&str, &str)]) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("fake-bin");
+    let log = dir.join("calls.log");
+    fs::create_dir_all(&bin).unwrap();
+    for (name, body) in programs {
+        let script = format!(
+            "#!/bin/sh\necho \"{name} $*\" >> '{}'\nif [ -n \"$FAIL\" ] && [ \"{name} $*\" = \"$FAIL\" ]; then echo \"{name} broke\" >&2; exit 1; fi\n{body}\nexit 0\n",
+            log.display()
+        );
+        fs::write(bin.join(name), script).unwrap();
+        fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    bin
+}
+
+#[cfg(unix)]
+fn with_path(bin: &Path) -> String {
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default())
+}
+
+/// What Composer, npx, npm and PHP do for `new`, without the network.
+#[cfg(unix)]
+const TOOLS: &[(&str, &str)] = &[
+    (
+        "composer",
+        r#"case "$1" in
+  create-project) for last; do :; done; mkdir -p "$last/resources/js/components" "$last/app/Models" && cd "$last" && touch artisan && echo '{"require": {"php": "^8.3"}}' > composer.json && echo '{}' > package.json && echo 'initializeTheme();' > resources/js/app.tsx && echo 'export function AppSidebar() {}' > resources/js/components/app-sidebar.tsx && echo 'APP_KEY=base64:x' > .env
+    cat > app/Models/User.php <<'PHP'
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+
+class User extends Authenticatable
+{
+    /** @use HasFactory<UserFactory> */
+    use HasFactory, Notifiable;
+}
+PHP
+    ;;
+  --version) echo 'Composer version 2.8.0';;
+esac"#,
+    ),
+    ("npx", r#"case "$*" in *" add "*) echo '{"dependencies": {"@ui-sdk/react": "^0.1.0"}}' > package.json;; esac"#),
+    ("npm", r#"case "$1" in install) mkdir -p node_modules;; run) mkdir -p public/build && touch public/build/manifest.json;; esac"#),
+    // `install:api` requires Laravel Sanctum, which composer.json then lists.
+    ("php", r#"case "$1 $2" in "-r "*) echo 8.3.6;; "artisan install:api") sed -i 's#"require": {#"require": {"laravel/sanctum": "^4.0", #' composer.json;; esac"#),
+    // What `shadcn add` installs the PHP kit's packages with.
+    ("pnpm", "echo 10.0.0"),
+];
+
+#[cfg(unix)]
+#[test]
+fn new_makes_the_app_from_the_kit_and_carries_on_after_a_failure() {
+    let dir = folder("new");
+    let bin = fake_bin(&dir, TOOLS);
+    let path = with_path(&bin);
+    let calls = || fs::read_to_string(dir.join("calls.log")).unwrap_or_default();
+
+    // The first step fails: what it made goes, and the same command starts again.
+    let mut new = Command::new(env!("CARGO_BIN_EXE_highlevel"));
+    let failed = new
+        .arg("-C")
+        .arg(&dir)
+        .args(["new", "shop"])
+        .env("PATH", &path)
+        .env("FAIL", "composer create-project --no-interaction --stability=dev laravel/react-starter-kit shop")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(err.contains("run `highlevel new shop` again"), "{err}");
+    assert!(!dir.join("shop").exists());
+
+    // A later step fails: the app is kept, and `new` carries on from that step.
+    let mut new = Command::new(env!("CARGO_BIN_EXE_highlevel"));
+    let failed = new.arg("-C").arg(&dir).args(["new", "shop"]).env("PATH", &path).env("FAIL", "npm run build").output().unwrap();
+    let out = String::from_utf8_lossy(&failed.stdout);
+    let err = String::from_utf8_lossy(&failed.stderr);
+    assert_eq!(failed.status.code(), Some(1), "{out}{err}");
+    assert!(out.contains("==> composer create-project --no-interaction --stability=dev laravel/react-starter-kit shop"), "{out}");
+    assert!(out.contains("==> npx --yes shadcn add shadcn/laravel-starter-kits/php-react --yes --overwrite"), "{out}");
+    assert!(err.contains("holds the app as far as it got") && err.contains("`npm run build` is next"), "{err}");
+    assert!(dir.join("shop/.highlevel-new.json").exists());
+    assert!(dir.join("shop/highlevel/ui.json").exists());
+
+    // It carries on as it was begun: a flag that would make another app is refused, not dropped.
+    let other = run_in(&dir, &["new", "shop", "--lang", "go"], Some(&path));
+    assert_eq!(other.code, 1);
+    assert!(other.err.contains("./shop was begun as a php app") || other.err.contains("shop was begun as a php app"), "{}", other.err);
+    assert!(other.err.contains("cannot take --lang go now") && other.err.contains("Run `highlevel new shop` to carry on"), "{}", other.err);
+    assert!(dir.join("shop/.highlevel-new.json").exists());
+
+    let again = run_in(&dir, &["new", "shop"], Some(&path));
+    assert_eq!(again.code, 0, "{}{}", again.out, again.err);
+    assert!(again.out.contains("Carrying on with"), "{}", again.out);
+    assert!(!again.out.contains("==> composer create-project"), "{}", again.out);
+    assert!(!dir.join("shop/.highlevel-new.json").exists());
+    assert!(again.out.contains("highlevel dev") && again.out.contains("http://127.0.0.1:8000"), "{}", again.out);
+    let calls = calls();
+    for step in ["composer create-project", "npx --yes shadcn add", "npm install", "php artisan install:api --without-migration-prompt --no-interaction", "php artisan migrate --no-interaction", "npm run build"] {
+        assert!(calls.contains(step), "{step} in {calls}");
+    }
+    // What the token API asks of the app is done by `new`, with what it did, before the apply: neither `apply` nor the end asks for it.
+    let first = String::from_utf8_lossy(&failed.stdout);
+    let user = fs::read_to_string(dir.join("shop/app/Models/User.php")).unwrap();
+    assert!(user.contains("use Illuminate\\Notifications\\Notifiable;\nuse Laravel\\Sanctum\\HasApiTokens;\n") && user.contains("    use HasApiTokens, HasFactory, Notifiable;\n"), "{user}");
+    assert!(first.contains("\n==> add HasApiTokens to app/Models/User.php\n    use Laravel\\Sanctum\\HasApiTokens;\n    use HasApiTokens, HasFactory, Notifiable;\n"), "{first}");
+    let order = ["==> php artisan install:api --without-migration-prompt --no-interaction", "==> add HasApiTokens to app/Models/User.php", "==> highlevel apply"].map(|s| first.find(s).unwrap_or_else(|| panic!("{s} in {first}")));
+    assert!(order[0] < order[1] && order[1] < order[2], "{first}");
+    for said in [first.as_ref(), again.out.as_str()] {
+        assert!(!said.contains("Run `php artisan install:api`") && !said.contains("add `use Laravel\\Sanctum\\HasApiTokens;`"), "{said}");
+    }
+    let doctor = json(&highlevel(&dir.join("shop"), &["--json", "doctor"]));
+    let items = doctor["languages"][0]["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["key"] == "php.sanctum" && i["state"] == "done") && !items.iter().any(|i| i["key"] == "php.tokens"), "{doctor}");
+    // So is the pin, written by its `init`.
+    assert_eq!(doctor["pin"].as_str(), env!("CARGO_PKG_VERSION").rsplit_once('.').map(|(minor, _)| minor));
+    let app: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join("shop/highlevel/app.json")).unwrap()).unwrap();
+    assert_eq!(app["apis"][0]["version"], "v1");
+    assert!(dir.join("shop/resources/js/pages/highlevel").is_dir() || dir.join("shop/routes/highlevel/web.php").exists());
+
+    // A folder that is there, and was not left by `new`, is not taken over.
+    let taken = run_in(&dir, &["new", "shop"], Some(&path));
+    assert_eq!(taken.code, 1);
+    assert!(taken.err.contains("It is a Highlevel app already") && taken.err.contains("highlevel doctor"), "{}", taken.err);
+}
+
+/// Laravel's React starter kit has pnpm's files, so the UI SDK's `shadcn
+/// add` installs its packages with pnpm: without pnpm, nothing is made.
+#[cfg(unix)]
+#[test]
+fn new_needs_pnpm_for_a_php_app_from_the_starter_kit() {
+    let dir = folder("new-no-pnpm");
+    let tools: Vec<(&str, &str)> = TOOLS.iter().copied().filter(|(name, _)| *name != "pnpm").collect();
+    let bin = fake_bin(&dir, &tools);
+    // The fake programs alone, so that a pnpm installed on this machine is not found.
+    let refused = run_in(&dir, &["new", "shop"], Some(&bin.display().to_string()));
+    assert_eq!(refused.code, 1, "{}", refused.out);
+    assert!(
+        refused.err.contains("these programs are needed to make a php app, and are not installed:\n  pnpm: install pnpm, which the starter kit's `shadcn add` installs packages with: `npm install -g pnpm`\nNothing was made."),
+        "{}",
+        refused.err
+    );
+    assert!(!dir.join("shop").exists());
+    assert!(!fs::read_to_string(dir.join("calls.log")).unwrap_or_default().contains("create-project"));
+    // From a copy of the kit, `shadcn add` is not run, and pnpm is not needed.
+    let kit = dir.join("php-react");
+    write(&kit, &[("artisan", ""), ("composer.json", "{\"require\": {\"php\": \"^8.3\"}}")]);
+    let from = run_in(&dir, &["new", "shop", "--from", kit.to_str().unwrap(), "--no-pages"], Some(&format!("{}:/usr/bin:/bin", bin.display())));
+    assert!(!from.err.contains("pnpm"), "{}", from.err);
+}
+
+/// A folder of entries alone, as `new --bare` and the console's wizard leave
+/// it, is made into the app around them, and its entries are never lost.
+#[cfg(unix)]
+#[test]
+fn new_makes_the_app_around_a_folder_of_entries() {
+    let dir = folder("new-around");
+    let bin = fake_bin(&dir, TOOLS);
+    let path = with_path(&bin);
+    let shop = dir.join("shop");
+    assert_eq!(highlevel(&dir, &["new", "shop", "--bare"]).code, 0);
+    assert_eq!(highlevel(&shop, &["add", "model", "Order", "total:money"]).code, 0);
+
+    // Each place that says how to make the app names the command that does it.
+    let doctor = highlevel(&shop, &["doctor"]);
+    assert!(doctor.out.contains("Run `highlevel new shop` in the folder above: it makes the app from the php-react kit around these entries."), "{}", doctor.out);
+    let refused = highlevel(&shop, &["apply"]);
+    assert!(refused.err.contains("Run `highlevel new shop` in the folder above"), "{}", refused.err);
+    let other = run_in(&dir, &["new", "shop", "--lang", "go"], Some(&path));
+    assert_eq!(other.code, 1);
+    assert!(other.err.contains("generated in php first"), "{}", other.err);
+    assert!(other.err.contains("`highlevel target add go` and `highlevel target remove php`"), "{}", other.err);
+    // A Go kit to make it from, with no --lang: the entries are what would change, not a flag.
+    let kit = dir.join("go-kit");
+    fs::create_dir_all(&kit).unwrap();
+    fs::write(kit.join("go.mod"), "module shop\n\ngo 1.27\n\nrequire go.laravel.com v0.2.0\n").unwrap();
+    let from = run_in(&dir, &["new", "shop", "--from", kit.to_str().unwrap()], Some(&path));
+    assert_eq!(from.code, 1);
+    assert!(from.err.contains("a go app, but the entries in") && from.err.contains("`highlevel target add go`"), "{}", from.err);
+    assert!(!from.err.contains("Leave out --lang"), "{}", from.err);
+    assert!(shop.join("highlevel/models/Order.json").is_file());
+
+    // The kit cannot be made: the entries are put back as they were.
+    let mut new = Command::new(env!("CARGO_BIN_EXE_highlevel"));
+    let failed = new
+        .arg("-C")
+        .arg(&dir)
+        .args(["new", "shop"])
+        .env("PATH", &path)
+        .env("FAIL", "composer create-project --no-interaction --stability=dev laravel/react-starter-kit shop")
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("The entries are back in"), "{}", String::from_utf8_lossy(&failed.stderr));
+    assert!(shop.join("highlevel/models/Order.json").is_file());
+    assert!(!dir.join(".highlevel-new-shop").exists());
+
+    // Made: the kit around the entries, which are applied as they are.
+    let made = run_in(&dir, &["new", "shop"], Some(&path));
+    assert_eq!(made.code, 0, "{}{}", made.out, made.err);
+    assert!(made.out.contains("Making the app around the entries in"), "{}", made.out);
+    assert!(made.out.contains("(skipped: highlevel/app.json is there already)"), "{}", made.out);
+    assert!(shop.join("artisan").is_file() && shop.join("highlevel/models/Order.json").is_file());
+    assert!(shop.join("highlevel/ui.json").is_file());
+    assert!(fs::read_to_string(shop.join("highlevel/state/schema.json")).unwrap().contains("orders"));
+    assert!(!dir.join(".highlevel-new-shop").exists());
+}
+
+/// The code `apply --no-app` wrote beside the entries does not stand in the
+/// way of making the app around them: `new` lets it go and applies afresh.
+/// Anything else beside the entries does, and is named.
+#[cfg(unix)]
+#[test]
+fn new_makes_the_app_around_code_written_with_no_app() {
+    let dir = folder("new-no-app");
+    let bin = fake_bin(&dir, &[TOOLS[1], TOOLS[2], ("go", "")]);
+    let path = with_path(&bin);
+    let kit = dir.join("go-react");
+    write(&kit, GO_KIT);
+    let shop = dir.join("shop");
+    fs::create_dir_all(&shop).unwrap();
+    assert_eq!(highlevel(&shop, &["init", "--lang", "go"]).code, 0);
+    assert_eq!(highlevel(&shop, &["add", "model", "Order", "total:money"]).code, 0);
+    let refused = highlevel(&shop, &["apply"]);
+    assert!(refused.err.contains("`highlevel apply --no-app`") && refused.err.contains("only while the files are as Highlevel wrote them"), "{}", refused.err);
+    assert_eq!(highlevel(&shop, &["apply", "--no-app"]).code, 0);
+    assert!(shop.join("models/order_gen.go").is_file());
+    // The way on is still the command the wizard gives.
+    let doctor = highlevel(&shop, &["doctor"]);
+    assert!(doctor.out.contains("Run `highlevel new shop` in the folder above"), "{}", doctor.out);
+
+    // A file of someone else's, or one changed by hand, is in the way, and named.
+    write(&shop, &[("notes.txt", "mine")]);
+    let generated = shop.join("models/order_gen.go");
+    let as_written = fs::read_to_string(&generated).unwrap();
+    fs::write(&generated, format!("{as_written}// mine\n")).unwrap();
+    let blocked = run_in(&dir, &["new", "shop", "--from", kit.to_str().unwrap()], Some(&path));
+    assert_eq!(blocked.code, 1);
+    assert!(blocked.err.contains("notes.txt   (not written by Highlevel)") && blocked.err.contains("models/order_gen.go   (changed since Highlevel wrote it)"), "{}", blocked.err);
+    assert!(shop.join("notes.txt").is_file() && fs::read_to_string(&generated).unwrap().ends_with("// mine\n"));
+    fs::remove_file(shop.join("notes.txt")).unwrap();
+    fs::write(&generated, &as_written).unwrap();
+
+    // Made: the code is let go of with the state that describes it, and written again into the app.
+    let made = run_in(&dir, &["new", "shop", "--from", kit.to_str().unwrap()], Some(&path));
+    assert_eq!(made.code, 0, "{}{}", made.out, made.err);
+    assert!(made.out.contains("files Highlevel wrote beside them with no app"), "{}", made.out);
+    assert!(shop.join("go.mod").is_file() && shop.join("models/order_gen.go").is_file());
+    assert!(made.out.contains("Applied for shop (go)") && made.out.contains("create table orders"), "{}", made.out);
+    assert!(!dir.join(".highlevel-new-shop").exists());
+    let plan = highlevel(&shop, &["plan"]);
+    assert!(plan.out.contains("Nothing to do"), "{}", plan.out);
+
+    // The kit cannot be made: the code is put back beside the entries, as it was.
+    let bin = fake_bin(&dir, TOOLS);
+    let other = dir.join("other");
+    assert_eq!(highlevel(&dir, &["new", "other", "--bare"]).code, 0);
+    assert_eq!(highlevel(&other, &["add", "model", "Order", "total:money"]).code, 0);
+    assert_eq!(highlevel(&other, &["apply", "--no-app"]).code, 0);
+    let mut new = Command::new(env!("CARGO_BIN_EXE_highlevel"));
+    let failed = new
+        .arg("-C")
+        .arg(&dir)
+        .args(["new", "other"])
+        .env("PATH", with_path(&bin))
+        .env("FAIL", "composer create-project --no-interaction --stability=dev laravel/react-starter-kit other")
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(other.join("app/Models/Order.php").is_file() && other.join("highlevel/state/files.json").is_file());
+    assert!(highlevel(&other, &["plan"]).out.contains("Nothing to do"));
+    assert!(!dir.join(".highlevel-new-other").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn new_makes_go_and_rust_apps_from_a_kit_or_the_laravel_cli() {
+    let dir = folder("new-go");
+    let bin = fake_bin(&dir, &[TOOLS[1], TOOLS[2], ("go", "")]);
+    // Without the Laravel CLI, nothing is made, and the way round it is said.
+    let refused = run_in(&dir, &["new", "shop", "--lang", "go"], Some(&format!("{}:/usr/bin:/bin", bin.display())));
+    assert_eq!(refused.code, 1);
+    assert!(refused.err.contains("Laravel CLI") && refused.err.contains("--from <path>"), "{}", refused.err);
+    assert!(!dir.join("shop").exists());
+
+    // From a copy of the kit: its language is the kit's.
+    let kit = dir.join("go-react");
+    write(&kit, GO_KIT);
+    write(&kit, &[("node_modules/x/index.js", ""), (".git/HEAD", "")]);
+    let made = run_in(&dir, &["new", "shop", "--from", kit.to_str().unwrap()], Some(&with_path(&bin)));
+    assert_eq!(made.code, 0, "{}{}", made.out, made.err);
+    let shop = dir.join("shop");
+    assert!(!shop.join("node_modules/x").exists() && !shop.join(".git").exists());
+    assert!(shop.join(".env").exists());
+    let app: serde_json::Value = serde_json::from_str(&fs::read_to_string(shop.join("highlevel/app.json")).unwrap()).unwrap();
+    assert_eq!(app["targets"], serde_json::json!(["go"]));
+    let calls = fs::read_to_string(dir.join("calls.log")).unwrap();
+    assert!(calls.contains("go mod tidy") && calls.contains("go run . key:generate"), "{calls}");
+    // The kit's .env names its placeholder Postgres; the app's database is SQLite, whose line `new` writes before
+    // the apply, saying what it was. The migration then runs, and neither `apply` nor the end asks for the line.
+    assert!(
+        made.out.contains("\n==> set DATABASE_URL in .env\n    DATABASE_URL=sqlite:database/database.sqlite   (was postgres://postgres@127.0.0.1/laravel, the kit's)\n\n==> highlevel apply\n"),
+        "{}",
+        made.out
+    );
+    let env = fs::read_to_string(shop.join(".env")).unwrap();
+    assert_eq!(env, "APP_KEY=\nDATABASE_URL=sqlite:database/database.sqlite\n");
+    assert!(calls.contains("go run . migrate") && !made.out.contains("(skipped: DATABASE_URL"), "{calls}");
+    assert!(!made.out.contains("Set `DATABASE_URL") && !made.out.contains("Then run `go run . migrate`"), "{}", made.out);
+    let doctor = json(&highlevel(&shop, &["--json", "doctor"]));
+    assert!(doctor["languages"][0]["items"].as_array().unwrap().iter().any(|i| i["key"] == "go.database" && i["state"] == "done"), "{doctor}");
+    assert!(made.out.contains("npm run dev") && made.out.contains("`go run . serve` runs the app alone"), "{}", made.out);
+
+    // Run again on an app whose .env names a database of its own: that line is left as it is.
+    let other = dir.join("mine");
+    let mut new = Command::new(env!("CARGO_BIN_EXE_highlevel"));
+    let failed = new.arg("-C").arg(&dir).args(["new", "mine", "--from", kit.to_str().unwrap()]).env("PATH", with_path(&bin)).env("FAIL", "npm install").output().unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    fs::write(other.join(".env"), "APP_KEY=\nDATABASE_URL=postgres://me@db.example.com/shop\n").unwrap();
+    let again = run_in(&dir, &["new", "mine"], Some(&with_path(&bin)));
+    assert_eq!(again.code, 0, "{}{}", again.out, again.err);
+    assert!(again.out.contains("\n==> set DATABASE_URL in .env\n    (skipped: DATABASE_URL in .env is set to another database, and is left as it is"), "{}", again.out);
+    assert_eq!(fs::read_to_string(other.join(".env")).unwrap(), "APP_KEY=\nDATABASE_URL=postgres://me@db.example.com/shop\n");
+    assert!(again.out.contains("Set `DATABASE_URL=sqlite:database/database.sqlite` in .env") && again.out.contains("Then run `go run . migrate`"), "{}", again.out);
+
+    // A kit of another language than the one asked for is refused before anything is made.
+    let wrong = run_in(&dir, &["new", "other", "--lang", "rust", "--from", kit.to_str().unwrap()], Some(&with_path(&bin)));
+    assert_eq!(wrong.code, 1);
+    assert!(wrong.err.contains("not a rust one"), "{}", wrong.err);
+    assert!(!dir.join("other").exists());
+}
