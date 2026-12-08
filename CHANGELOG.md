@@ -10,7 +10,7 @@ What arrived in each version of Highlevel. The commands themselves are described
 - `hl`, installed as a short name for `highlevel`.
 - Tests of the actions and pages written into Go and Rust apps, as PHP's are. Until then `conform` holds those apps to the dry runs.
 - Two-factor sign-in and passkeys in Go and Rust apps, whose frameworks have neither.
-- Windows, tested. Its binary is built with each release, but Highlevel is not tested on Windows yet: use the Linux binary under WSL.
+- Windows, tested. Its binary is built with each release and installs with `install.ps1`, but Highlevel's own tests do not run on Windows yet: under WSL, the Linux binary is the tested one.
 
 ## 0.1.0 (8 December 2026)
 
@@ -33,5 +33,5 @@ The first release. An app is kept as JSON entries in `highlevel/`, and Highlevel
 - **Versions.** Each project is pinned to a minor version of Highlevel (`"highlevel": "0.1"` in `highlevel/app.json`), and only that minor version writes to it; another reads it after a warning line. `highlevel upgrade` shows what a newer Highlevel writes differently, with what arrived in these notes, and `--apply` writes it and moves the pin. See [`docs/change.md`](docs/change.md).
 - **The console.** `highlevel dev` serves the app, its queue worker, its scheduler and the console: the wizard, a storyboard for every model, a lane for every action, job and notification, the pages and the design with previews, the icon picker, review and apply, and the agent panel with Claude through Claude Code. See [`docs/console.md`](docs/console.md).
 - **Agents.** `highlevel mcp` serves every command as a tool, with the entry reference as resources. See [`docs/agents.md`](docs/agents.md).
-- **Prebuilt binaries, and a licence.** Each release carries Highlevel for Linux (x86_64 and arm64, static), macOS (Intel and Apple silicon) and Windows, with SHA-256 sums. Highlevel is under the MIT licence; the starter kit's files and Lucide's icons it carries keep theirs, listed in `THIRD-PARTY-NOTICES.md`.
+- **Prebuilt binaries, and a licence.** Each release carries Highlevel for Linux (x86_64 and arm64, static), macOS (Intel and Apple silicon) and Windows, with SHA-256 sums. `install.sh` (Linux and macOS) and `install.ps1` (Windows) download the one for the computer they run on, check its sum and install it. Highlevel is under the MIT licence; the starter kit's files and Lucide's icons it carries keep theirs, listed in `THIRD-PARTY-NOTICES.md`.
 - **The docs are split by task under `docs/`.** With a [tutorial](docs/tutorial.md) that a test runs as written, and a [glossary](docs/glossary.md).

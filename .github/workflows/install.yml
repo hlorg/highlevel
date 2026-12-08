@@ -1,0 +1,197 @@
+# The install scripts on Linux (x86_64 and arm64), macOS and Windows: each
+# installs this commit's binary, packaged as a release packages it, from a
+# stand-in for the releases page. After each release, the release workflow
+# installs the release itself the same way.
+name: Install
+
+on:
+  push:
+    paths:
+      - install.sh
+      - install.ps1
+      - tests/install/**
+      - .github/scripts/package.sh
+      - .github/workflows/install.yml
+  pull_request:
+    paths:
+      - install.sh
+      - install.ps1
+      - tests/install/**
+      - .github/scripts/package.sh
+      - .github/workflows/install.yml
+  workflow_dispatch:
+
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.97"
+
+jobs:
+  install:
+    name: Install on ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { name: Linux arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { name: macOS, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: Windows, os: windows-latest, target: x86_64-pc-windows-msvc }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked
+
+      # The release this commit would make, under its version's tag, and
+      # one whose archive does not match its sum.
+      - name: The stand-in for the releases page
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          tag="v$version"
+          binary=target/debug/highlevel
+          if [ "$RUNNER_OS" = Windows ]; then binary=$binary.exe; fi
+          bash .github/scripts/package.sh "${{ matrix.target }}" "$tag" "$binary"
+          releases="$RUNNER_TEMP/releases"
+          mkdir -p "$releases/$tag" "$releases/v0.0.1"
+          mv dist/* "$releases/$tag/"
+          for file in "$releases/$tag"/highlevel-*; do
+            case $file in *.sha256) continue ;; esac
+            bad=$(basename "$file" | sed "s/$tag/v0.0.1/")
+            cp "$file" "$releases/v0.0.1/$bad"
+            echo "0000000000000000000000000000000000000000000000000000000000000000  $bad" > "$releases/v0.0.1/$bad.sha256"
+          done
+          {
+            echo "RELEASES=$releases"
+            echo "HIGHLEVEL_RELEASES=http://127.0.0.1:8765"
+            echo "TAG=$tag"
+            echo "VERSION=$version"
+          } >> "$GITHUB_ENV"
+      - name: Serve it
+        if: runner.os != 'Windows'
+        run: nohup python3 tests/install/releases.py "$RELEASES" 8765 "$TAG" > "$RUNNER_TEMP/releases.log" 2>&1 &
+      - name: Serve it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process -FilePath python -ArgumentList @('tests/install/releases.py', $env:RELEASES, '8765', $env:TAG) `
+            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'releases.out') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'releases.log')
+      - name: It answers
+        run: |
+          for _ in $(seq 30); do
+            if curl -fsS "$HIGHLEVEL_RELEASES/tag/$TAG" > /dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS "$HIGHLEVEL_RELEASES/tag/$TAG"
+
+      - name: install.sh is clean to shellcheck
+        if: runner.os == 'Linux'
+        run: shellcheck install.sh .github/scripts/package.sh
+
+      - name: "install.sh: the latest release, piped into sh as the README gives it"
+        if: runner.os != 'Windows'
+        run: |
+          dir="$RUNNER_TEMP/latest"
+          sh -s -- --dir "$dir" < install.sh | tee out.txt
+          test "$("$dir/highlevel" --version)" = "highlevel $VERSION"
+          grep -q "is not on your PATH yet" out.txt
+      - name: "install.sh: a release named, then again over it, on the PATH, from bash"
+        if: runner.os != 'Windows'
+        run: |
+          dir="$RUNNER_TEMP/named"
+          sh install.sh --version "$TAG" --dir "$dir"
+          test "$("$dir/highlevel" --version)" = "highlevel $VERSION"
+          PATH="$dir:$PATH" HIGHLEVEL_VERSION="$VERSION" HIGHLEVEL_INSTALL_DIR="$dir" bash install.sh | tee out.txt
+          grep -q "Next: highlevel new shop" out.txt
+          test "$(PATH="$dir:$PATH" highlevel --version)" = "highlevel $VERSION"
+      - name: "install.sh: from zsh, and from an x86_64 shell under Rosetta, which takes the native binary"
+        if: runner.os == 'macOS'
+        run: |
+          zsh install.sh --dir "$RUNNER_TEMP/zsh"
+          test "$("$RUNNER_TEMP/zsh/highlevel" --version)" = "highlevel $VERSION"
+          if arch -x86_64 /usr/bin/true 2> /dev/null; then
+            arch -x86_64 /bin/sh install.sh --dir "$RUNNER_TEMP/rosetta" | tee out.txt
+            grep -q "for aarch64-apple-darwin" out.txt
+          else
+            echo "Rosetta is not installed on this runner: that case is not played."
+          fi
+      - name: "install.sh: a sum that does not match, and a release that is not there, install nothing"
+        if: runner.os != 'Windows'
+        run: |
+          if sh install.sh --version v0.0.1 --dir "$RUNNER_TEMP/bad" 2> err.txt; then exit 1; fi
+          cat err.txt
+          grep -q "does not match its SHA-256 sum" err.txt
+          test ! -e "$RUNNER_TEMP/bad/highlevel"
+          if sh install.sh --version v9.9.9 --dir "$RUNNER_TEMP/none" 2> err.txt; then exit 1; fi
+          cat err.txt
+          grep -q "Is v9.9.9 a release of Highlevel?" err.txt
+          test ! -e "$RUNNER_TEMP/none/highlevel"
+
+      - name: "install.ps1 in PowerShell 7: the latest release, run as the README gives it (irm | iex)"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'latest'
+          $env:HIGHLEVEL_INSTALL_DIR = $dir
+          Get-Content -Raw .\install.ps1 | Invoke-Expression
+          $installed = & (Join-Path $dir 'highlevel.exe') --version
+          if ($installed -ne "highlevel $env:VERSION") { throw "Installed: $installed" }
+          # Its folder is on the user's PATH, and this session finds it already.
+          $userPath = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+          if ($userPath -notcontains $dir) { throw "Not on the user's PATH: $userPath" }
+          if ((Get-Command highlevel).Source -ne (Join-Path $dir 'highlevel.exe')) { throw "This session finds $((Get-Command highlevel).Source)" }
+      - name: "install.ps1 in Windows PowerShell 5.1: the latest release, a release named, then again over it, PATH left alone"
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $before = [Environment]::GetEnvironmentVariable('Path', 'User')
+          $dir = Join-Path $env:RUNNER_TEMP 'latest51'
+          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Dir $dir -NoPathUpdate
+          $installed = & (Join-Path $dir 'highlevel.exe') --version
+          if ($installed -ne "highlevel $env:VERSION") { throw "Installed: $installed" }
+          $dir = Join-Path $env:RUNNER_TEMP 'named'
+          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $env:TAG -Dir $dir -NoPathUpdate
+          $installed = & (Join-Path $dir 'highlevel.exe') --version
+          if ($installed -ne "highlevel $env:VERSION") { throw "Installed: $installed" }
+          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $env:VERSION -Dir $dir -NoPathUpdate
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -ne $before) { throw 'The user PATH was changed.' }
+      - name: "install.ps1: a sum that does not match, and a release that is not there, install nothing"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($case in @(@('v0.0.1', 'does not match its SHA-256 sum'), @('v9.9.9', 'Is v9.9.9 a release of Highlevel\?'))) {
+            $dir = Join-Path $env:RUNNER_TEMP $case[0]
+            $said = $null
+            try {
+              & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $case[0] -Dir $dir -NoPathUpdate
+            } catch {
+              $said = "$_"
+            }
+            Write-Host "$($case[0]): $said"
+            if ($said -notmatch $case[1]) { throw "Expected a refusal that says '$($case[1])'." }
+            if (Test-Path (Join-Path $dir 'highlevel.exe')) { throw 'It installed something.' }
+          }
+      - name: "install.sh under Git Bash points to PowerShell"
+        if: runner.os == 'Windows'
+        run: |
+          if sh install.sh --dir "$RUNNER_TEMP/gitbash" 2> err.txt; then exit 1; fi
+          cat err.txt
+          grep -q "install.ps1 | iex" err.txt
+
+      - name: The stand-in's log
+        if: always()
+        run: cat "$RUNNER_TEMP/releases.log" || true

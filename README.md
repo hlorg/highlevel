@@ -14,7 +14,27 @@ highlevel dev         # the app, its queue worker, its scheduler and the console
 
 ## Install
 
-**A prebuilt binary.** Each release on GitHub carries Highlevel for Linux (x86_64 and arm64, linked statically, so it runs on any distribution), macOS (Intel and Apple silicon) and Windows, each archive with its SHA-256 sum. Download the archive for your system from the [Releases page](https://github.com/hlorg/highlevel/releases), check it, and put `highlevel` on your `PATH`:
+On Linux or macOS:
+
+```
+curl -fsSL https://raw.githubusercontent.com/hlorg/highlevel/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```
+irm https://raw.githubusercontent.com/hlorg/highlevel/main/install.ps1 | iex
+```
+
+Each downloads the latest release's binary for your computer, checks it against its SHA-256 sum, and installs `highlevel`: in `~/.local/bin` on Linux and macOS, which it tells you to add to your `PATH` if it is not there yet, and in `%LOCALAPPDATA%\Programs\Highlevel` on Windows, which it puts on your `PATH`. Another release, or another folder:
+
+```
+curl -fsSL https://raw.githubusercontent.com/hlorg/highlevel/main/install.sh | sh -s -- --version v0.1.0 --dir ~/bin
+```
+
+In PowerShell, the same are `-Version` and `-Dir`, as the top of [install.ps1](install.ps1) shows. Both scripts are short: read [install.sh](install.sh) and [install.ps1](install.ps1) first if you like.
+
+**By hand.** Each release on GitHub carries Highlevel for Linux (x86_64 and arm64, linked statically, so it runs on any distribution), macOS (Intel and Apple silicon) and Windows, each archive with its SHA-256 sum. Download the archive for your system from the [Releases page](https://github.com/hlorg/highlevel/releases), check it, and put `highlevel` on your `PATH`:
 
 ```
 sha256sum -c highlevel-v0.1.0-x86_64-unknown-linux-musl.tar.gz.sha256    # on macOS: shasum -a 256 -c
@@ -23,7 +43,7 @@ cp highlevel-v0.1.0-x86_64-unknown-linux-musl/highlevel ~/.local/bin/
 highlevel --version
 ```
 
-The binaries are not signed. On macOS, a binary downloaded in a browser is held back until you clear it: `xattr -d com.apple.quarantine ~/.local/bin/highlevel`. On Windows, use the Linux binary under WSL: the Windows binary is built too, but Highlevel is not tested on Windows yet.
+The binaries are not signed. On macOS, a binary downloaded in a browser is held back until you clear it: `xattr -d com.apple.quarantine ~/.local/bin/highlevel` (one the install script downloads is not). On Windows, Highlevel installs and runs, but its tests do not run there yet: under WSL, the Linux binary is the tested one.
 
 **From source**, with a recent stable Rust and Cargo (it is built and tested with Rust 1.97):
 

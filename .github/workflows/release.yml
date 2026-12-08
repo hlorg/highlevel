@@ -1,7 +1,8 @@
 # Prebuilt binaries of Highlevel, on a tag that names the crate's version
 # (v0.1.0 for version = "0.1.0" in Cargo.toml): built for Linux
 # (x86_64 and arm64, static), macOS (Intel and Apple silicon) and Windows,
-# and put on the tag's GitHub release with their SHA-256 sums.
+# and put on the tag's GitHub release with their SHA-256 sums. Then each
+# install script installs the release on each system.
 name: Release
 
 on:
@@ -65,24 +66,9 @@ jobs:
         run: target/${{ matrix.target }}/release/highlevel --version
       - name: Package
         run: |
-          name="highlevel-$GITHUB_REF_NAME-${{ matrix.target }}"
-          mkdir -p "dist/$name"
-          cp README.md CHANGELOG.md LICENSE THIRD-PARTY-NOTICES.md "dist/$name/"
-          cd dist
-          if [ "${{ runner.os }}" = Windows ]; then
-            cp "../target/${{ matrix.target }}/release/highlevel.exe" "$name/"
-            7z a -tzip "$name.zip" "$name" > /dev/null
-            archive="$name.zip"
-          else
-            cp "../target/${{ matrix.target }}/release/highlevel" "$name/"
-            tar -czf "$name.tar.gz" "$name"
-            archive="$name.tar.gz"
-          fi
-          if command -v sha256sum > /dev/null; then
-            sha256sum "$archive" > "$archive.sha256"
-          else
-            shasum -a 256 "$archive" > "$archive.sha256"
-          fi
+          binary="target/${{ matrix.target }}/release/highlevel"
+          if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
+          bash .github/scripts/package.sh "${{ matrix.target }}" "$GITHUB_REF_NAME" "$binary"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -114,3 +100,44 @@ jobs:
           ' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "Highlevel $version." > notes.md
           gh release create "$GITHUB_REF_NAME" dist/* --title "Highlevel $version" --notes-file notes.md --verify-tag
+
+  # The release as people install it: each install script, on each system,
+  # takes the release by its tag and as the latest, and the binary it puts
+  # in place says this version.
+  install:
+    name: Install on ${{ matrix.name }}
+    needs: release
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux x86_64, os: ubuntu-latest }
+          - { name: Linux arm64, os: ubuntu-24.04-arm }
+          - { name: macOS, os: macos-latest }
+          - { name: Windows, os: windows-latest }
+    steps:
+      - uses: actions/checkout@v5
+      - name: install.sh, the release by its tag and as the latest
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sh install.sh --version "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/named"
+          test "$("$RUNNER_TEMP/named/highlevel" --version)" = "highlevel $version"
+          sh -s -- --dir "$RUNNER_TEMP/latest" < install.sh
+          test "$("$RUNNER_TEMP/latest/highlevel" --version)" = "highlevel $version"
+      - name: install.ps1, the release by its tag and as the latest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $dir = Join-Path $env:RUNNER_TEMP 'named'
+          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $env:GITHUB_REF_NAME -Dir $dir -NoPathUpdate
+          $installed = & (Join-Path $dir 'highlevel.exe') --version
+          if ($installed -ne "highlevel $version") { throw "Installed: $installed" }
+          $env:HIGHLEVEL_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'latest'
+          Get-Content -Raw .\install.ps1 | Invoke-Expression
+          $installed = highlevel --version
+          if ($installed -ne "highlevel $version") { throw "Installed: $installed" }

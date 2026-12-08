@@ -73,6 +73,8 @@ Then run `php artisan test --filter=HighlevelTest`. While `phpunit.xml` keeps th
 - **The console in a browser**: `tests/console/walk.js`, with Playwright's Chromium;
 - **A PHP app from `highlevel new`**: `new` run from nothing, with Composer, npm and the kit's own source from the network; `doctor` with nothing left to do; the app's tests; then the example's entries applied to it, its tests, and `conform --lang php`.
 
+`.github/workflows/install.yml` runs when the install scripts change: on Linux (x86_64 and arm64), macOS and Windows, `install.sh` and `install.ps1` install this commit's binary, packaged as a release packages it (`.github/scripts/package.sh`), from a stand-in for the releases page (`tests/install/releases.py`). It plays the latest release and one named, an install over an earlier one, `sh`, `bash`, `zsh`, PowerShell 7 and Windows PowerShell 5.1, and a sum that does not match and a release that is not there, which install nothing.
+
 ## Releases
 
-`.github/workflows/release.yml` builds the binaries and publishes them on a tag that names the version in `Cargo.toml`: for version 0.2.0, push the tag `v0.2.0`. A tag that names another version is refused before anything is built. The release's notes are that version's section of the changelog, so write it first.
+`.github/workflows/release.yml` builds the binaries and publishes them on a tag that names the version in `Cargo.toml`: for version 0.2.0, push the tag `v0.2.0`. A tag that names another version is refused before anything is built. The release's notes are that version's section of the changelog, so write it first. Once the release is published, the workflow installs it with `install.sh` and `install.ps1` on Linux, macOS and Windows, by its tag and as the latest.
