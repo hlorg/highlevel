@@ -81,22 +81,14 @@ jobs:
             echo "TAG=$tag"
             echo "VERSION=$version"
           } >> "$GITHUB_ENV"
+      # In a process of its own, which outlives this step on each system.
       - name: Serve it
-        if: runner.os != 'Windows'
-        run: nohup python3 tests/install/releases.py "$RELEASES" 8765 "$TAG" > "$RUNNER_TEMP/releases.log" 2>&1 &
-      - name: Serve it
-        if: runner.os == 'Windows'
-        shell: pwsh
         run: |
-          Start-Process -FilePath python -ArgumentList @('tests/install/releases.py', $env:RELEASES, '8765', $env:TAG) `
-            -RedirectStandardOutput (Join-Path $env:RUNNER_TEMP 'releases.out') -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'releases.log')
-      - name: It answers
-        run: |
-          for _ in $(seq 30); do
-            if curl -fsS "$HIGHLEVEL_RELEASES/tag/$TAG" > /dev/null 2>&1; then break; fi
-            sleep 1
-          done
-          curl -fsS "$HIGHLEVEL_RELEASES/tag/$TAG"
+          python=python3
+          if [ "$RUNNER_OS" = Windows ]; then python=python; fi
+          "$python" tests/install/releases.py --background "$RUNNER_TEMP/releases.log" "$RELEASES" 8765 "$TAG"
+      - name: It answers from the steps after
+        run: curl -fsS --retry 5 --retry-connrefused --retry-delay 1 "$HIGHLEVEL_RELEASES/tag/$TAG"
 
       - name: install.sh is clean to shellcheck
         if: runner.os == 'Linux'

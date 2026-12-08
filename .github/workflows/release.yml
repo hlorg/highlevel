@@ -1,24 +1,81 @@
-# Prebuilt binaries of Highlevel, on a tag that names the crate's version
-# (v0.1.0 for version = "0.1.0" in Cargo.toml): built for Linux
-# (x86_64 and arm64, static), macOS (Intel and Apple silicon) and Windows,
-# and put on the tag's GitHub release with their SHA-256 sums. Then each
-# install script installs the release on each system.
+# A release of Highlevel: the version in Cargo.toml, tagged (v0.1.0 for
+# version = "0.1.0"), built for Linux (x86_64 and arm64, static), macOS
+# (Intel and Apple silicon) and Windows, and put on the tag's GitHub release
+# with their SHA-256 sums. Then each install script installs the release on
+# each system.
+#
+# Run it from the Actions tab (Release, then "Run workflow", on main): once
+# every binary is built, it tags the commit and publishes the release. Or
+# push the tag yourself. Either way, the commit's CI must have passed, and
+# the version must not be released already. Nothing is tagged or published
+# unless every binary builds, so a failed run can be run again.
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags: ["v*"]
 
+# One release at a time, each to its end.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
   contents: write
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.97"
 
 jobs:
+  check:
+    name: The version and the commit's CI
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          tag="v$version"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "The tag $GITHUB_REF_NAME does not name the version in Cargo.toml, $version: tag v$version instead." >&2
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "Releases are made from main: run this workflow on main, not on $GITHUB_REF_NAME." >&2
+            exit 1
+          fi
+
+          # The commit's CI, which must have passed.
+          ci=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&per_page=1" \
+            --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"' 2> /dev/null || true)
+          case $ci in
+            "completed success") echo "CI passed on $GITHUB_SHA." ;;
+            "" | null*) echo "CI has not run on $GITHUB_SHA. Push it to main, wait for CI to pass, then run this again." >&2; exit 1 ;;
+            completed*) echo "CI did not pass on $GITHUB_SHA ($ci): fix it before releasing." >&2; exit 1 ;;
+            *) echo "CI has not finished on $GITHUB_SHA yet ($ci): run this again once it has passed." >&2; exit 1 ;;
+          esac
+
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "$tag is tagged already. To release again, raise the version in Cargo.toml, with its section in CHANGELOG.md, and push that to main." >&2
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > /dev/null 2>&1; then
+            echo "$tag is released already. To release again, raise the version in Cargo.toml, with its section in CHANGELOG.md, and push that to main." >&2
+            exit 1
+          fi
+          echo "Releasing $tag from $GITHUB_SHA."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.target }}
+    needs: check
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     strategy:
@@ -35,13 +92,6 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v5
-      - name: The tag names the crate's version
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "The tag $GITHUB_REF_NAME does not name the version in Cargo.toml, $version: tag v$version instead." >&2
-            exit 1
-          fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
@@ -68,7 +118,7 @@ jobs:
         run: |
           binary="target/${{ matrix.target }}/release/highlevel"
           if [ "$RUNNER_OS" = Windows ]; then binary="$binary.exe"; fi
-          bash .github/scripts/package.sh "${{ matrix.target }}" "$GITHUB_REF_NAME" "$binary"
+          bash .github/scripts/package.sh "${{ matrix.target }}" "${{ needs.check.outputs.tag }}" "$binary"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -78,9 +128,11 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  # The tag, when the workflow was run from the Actions tab, and the release,
+  # in one step once every binary is built.
   release:
-    name: Publish the release
-    needs: build
+    name: Tag and publish the release
+    needs: [check, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -91,22 +143,23 @@ jobs:
       - name: The release, with this version's notes from the changelog
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           # This version's section of the changelog, without its heading.
           awk -v v="$version" '
             /^## / { if (found) exit; if (index($0, "## " v " ") == 1 || $0 == "## " v) { found = 1; next } }
             found { print }
           ' CHANGELOG.md > notes.md
           [ -s notes.md ] || echo "Highlevel $version." > notes.md
-          gh release create "$GITHUB_REF_NAME" dist/* --title "Highlevel $version" --notes-file notes.md --verify-tag
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "Highlevel $version" --notes-file notes.md
 
   # The release as people install it: each install script, on each system,
   # takes the release by its tag and as the latest, and the binary it puts
   # in place says this version.
   install:
     name: Install on ${{ matrix.name }}
-    needs: release
+    needs: [check, release]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -117,14 +170,16 @@ jobs:
           - { name: Linux arm64, os: ubuntu-24.04-arm }
           - { name: macOS, os: macos-latest }
           - { name: Windows, os: windows-latest }
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
     steps:
       - uses: actions/checkout@v5
       - name: install.sh, the release by its tag and as the latest
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          sh install.sh --version "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/named"
+          version="${TAG#v}"
+          sh install.sh --version "$TAG" --dir "$RUNNER_TEMP/named"
           test "$("$RUNNER_TEMP/named/highlevel" --version)" = "highlevel $version"
           sh -s -- --dir "$RUNNER_TEMP/latest" < install.sh
           test "$("$RUNNER_TEMP/latest/highlevel" --version)" = "highlevel $version"
@@ -132,9 +187,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $version = $env:TAG.TrimStart('v')
           $dir = Join-Path $env:RUNNER_TEMP 'named'
-          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $env:GITHUB_REF_NAME -Dir $dir -NoPathUpdate
+          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $env:TAG -Dir $dir -NoPathUpdate
           $installed = & (Join-Path $dir 'highlevel.exe') --version
           if ($installed -ne "highlevel $version") { throw "Installed: $installed" }
           $env:HIGHLEVEL_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'latest'
