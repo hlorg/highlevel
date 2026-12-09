@@ -108,7 +108,7 @@ jobs:
           sh install.sh --version "$TAG" --dir "$dir"
           test "$("$dir/highlevel" --version)" = "highlevel $VERSION"
           PATH="$dir:$PATH" HIGHLEVEL_VERSION="$VERSION" HIGHLEVEL_INSTALL_DIR="$dir" bash install.sh | tee out.txt
-          grep -q "Next: highlevel new shop" out.txt
+          grep -q "Next: highlevel dev" out.txt
           test "$(PATH="$dir:$PATH" highlevel --version)" = "highlevel $VERSION"
       - name: "install.sh: from zsh, and from an x86_64 shell under Rosetta, which takes the native binary"
         if: runner.os == 'macOS'

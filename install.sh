@@ -194,7 +194,7 @@ main() {
 
     case ":${PATH:-}:" in
         *":$dir:"*)
-            say "Next: highlevel new shop"
+            say "Next: highlevel dev    (opens the console in your browser, to set up your stack and make your first project)"
             ;;
         *)
             say ""
@@ -202,7 +202,7 @@ main() {
             say ""
             say "  export PATH=\"$dir:\$PATH\""
             say ""
-            say "Then: highlevel new shop"
+            say "Then: highlevel dev"
             ;;
     esac
 }

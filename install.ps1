@@ -114,7 +114,7 @@ function Install-Highlevel {
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         $onPath = @(("$userPath;$env:Path") -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -eq $Dir.TrimEnd('\') }).Count -gt 0
         if ($onPath) {
-            Write-Host 'Next: highlevel new shop'
+            Write-Host 'Next: highlevel dev    (opens the console in your browser, to set up your stack and make your first project)'
         } elseif ($NoPathUpdate) {
             Write-Host ''
             Write-Host "$Dir is not on your PATH. Add it in Settings, under Environment Variables, or run:"
@@ -125,7 +125,7 @@ function Install-Highlevel {
             [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
             $env:Path = "$Dir;$env:Path"
             Write-Host "Put $Dir on your PATH. Terminals opened from now on find highlevel; this one does already."
-            Write-Host 'Next: highlevel new shop'
+            Write-Host 'Next: highlevel dev    (opens the console in your browser, to set up your stack and make your first project)'
         }
     } finally {
         Remove-Item -Recurse -Force -Path $tmp -ErrorAction SilentlyContinue
