@@ -121,6 +121,35 @@ jobs:
           else
             echo "Rosetta is not installed on this runner: that case is not played."
           fi
+      # After Highlevel, what a first app needs: `highlevel setup`, which asks
+      # y/n before each install at a terminal. Here there is nobody to ask.
+      - name: "install.sh: with nobody to ask, nothing more is installed; --no-setup; --yes, with a stand-in for each installer"
+        if: runner.os != 'Windows'
+        run: |
+          # Every installer is a stand-in that installs nothing, so that no step here installs a tool.
+          for key in PHP COMPOSER NODE PNPM GO RUST CC LARAVEL CLAUDE OPENCODE GROK; do
+            export "HIGHLEVEL_SETUP_$key=echo 'a stand-in for the installer'; exit 1"
+          done
+          dir="$RUNNER_TEMP/setup"
+          PATH="$dir:$PATH" sh install.sh --dir "$dir" | tee out.txt
+          grep -q "Or: highlevel setup" out.txt
+          if grep -q "what this computer needs" out.txt; then exit 1; fi
+          PATH="$dir:$PATH" sh install.sh --dir "$dir" --no-setup --yes | tee out.txt
+          if grep -q "what this computer needs" out.txt; then exit 1; fi
+          # --yes asks nothing, and runs the installer of each tool that is missing.
+          status=0
+          sh install.sh --dir "$dir" --yes --stack go > out.txt 2>&1 || status=$?
+          cat out.txt
+          grep -q "For Go apps" out.txt
+          if grep -q "Laravel CLI: not found" out.txt; then
+            test "$status" = 1
+            grep -q "a stand-in for the installer" out.txt
+            grep -q "Still needed for Go apps" out.txt
+          else
+            test "$status" = 0
+          fi
+          if sh install.sh --dir "$dir" --stack java 2> err.txt; then exit 1; fi
+          grep -q "php, go or rust" err.txt
       - name: "install.sh: a sum that does not match, and a release that is not there, install nothing"
         if: runner.os != 'Windows'
         run: |
@@ -176,6 +205,26 @@ jobs:
           if ($installed -ne "highlevel $env:VERSION") { throw "Installed: $installed" }
           & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Version $env:VERSION -Dir $dir -NoPathUpdate
           if ([Environment]::GetEnvironmentVariable('Path', 'User') -ne $before) { throw 'The user PATH was changed.' }
+      - name: "install.ps1: -NoSetup, and a kind of app that is none of Setup's"
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'setup'
+          & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Dir $dir -NoPathUpdate -NoSetup
+          $installed = & (Join-Path $dir 'highlevel.exe') --version
+          if ($installed -ne "highlevel $env:VERSION") { throw "Installed: $installed" }
+          $said = $null
+          try {
+            & ([scriptblock]::Create((Get-Content -Raw .\install.ps1))) -Dir $dir -NoPathUpdate -Stack java
+          } catch {
+            $said = "$_"
+          }
+          if ($said -notmatch 'php, go or rust') { throw "Expected a refusal of -Stack java, got: $said" }
+          # The session's variables are taken away again.
+          Get-Content -Raw .\install.ps1 | Invoke-Expression
+          foreach ($name in 'HighlevelStack', 'HighlevelAgent', 'HighlevelYes', 'HighlevelNoSetup') {
+            if (Get-Variable $name -ErrorAction SilentlyContinue) { throw "`$$name was left in the session." }
+          }
       - name: "install.ps1: a sum that does not match, and a release that is not there, install nothing"
         if: runner.os == 'Windows'
         shell: pwsh

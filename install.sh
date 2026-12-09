@@ -6,6 +6,16 @@
 #   curl -fsSL https://raw.githubusercontent.com/hlorg/highlevel/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/hlorg/highlevel/main/install.sh | sh -s -- --version v0.1.0 --dir /usr/local/bin
 #
+# Then, at a terminal, it goes on to what your first app needs: it asks
+# which kind of app you will make (PHP, Go or Rust), shows which of its tools
+# are here (PHP and Composer, Node.js, pnpm, the Laravel CLI, Go, Rust), and
+# asks y/n before installing each one that is missing, with its own
+# installer. `highlevel setup` is that step, and can be run again at any
+# time. --no-setup leaves it out; --yes answers yes to each.
+#
+#   curl -fsSL https://raw.githubusercontent.com/hlorg/highlevel/main/install.sh | sh -s -- --stack go
+#   curl -fsSL https://raw.githubusercontent.com/hlorg/highlevel/main/install.sh | sh -s -- --no-setup
+#
 # On Windows, use install.ps1 in PowerShell, or this script under WSL.
 
 set -eu
@@ -13,10 +23,17 @@ set -eu
 usage() {
     cat <<'EOF'
 Installs Highlevel: the prebuilt binary for this computer, checked against its SHA-256 sum.
+Then, at a terminal, it asks which kind of app you will make, and asks y/n before installing
+each tool that kind needs and this computer lacks: PHP and Composer, Node.js, pnpm, the
+Laravel CLI, Go, Rust. Nothing but Highlevel is installed without a yes.
 
 Options (or the environment variable beside each):
   --version <tag>   HIGHLEVEL_VERSION       the release to install, such as v0.1.0 (default: the latest)
   --dir <folder>    HIGHLEVEL_INSTALL_DIR   where to put `highlevel` (default: ~/.local/bin)
+  --stack <kind>    HIGHLEVEL_STACK         the kind of app to set up for: php, go or rust (default: it asks)
+  --agent <agent>   HIGHLEVEL_AGENT         a coding agent to install too: claude, opencode, grok or none
+  -y, --yes         HIGHLEVEL_SETUP=yes     install what the stack needs without asking (PHP's, unless --stack)
+  --no-setup        HIGHLEVEL_SETUP=no      install Highlevel alone
   -h, --help        this help
 EOF
 }
@@ -25,8 +42,33 @@ say() {
     printf '%s\n' "$*"
 }
 
+# Weight and a little colour at a terminal that shows them; none in a pipe or a log.
+bold=
+dim=
+green=
+cyan=
+red=
+plain=
+done_mark=
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+    escape=$(printf '\033')
+    bold="${escape}[1m"
+    dim="${escape}[2m"
+    green="${escape}[32m"
+    cyan="${escape}[36m"
+    plain="${escape}[0m"
+    done_mark="${green}✓${plain} "
+fi
+if [ -t 2 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-dumb}" != dumb ]; then
+    red="$(printf '\033')[1;31m"
+fi
+
 fail() {
-    printf 'error: %s\n' "$*" >&2
+    if [ -n "$red" ]; then
+        printf '%serror%s: %s\n' "$red" "$(printf '\033')[0m" "$*" >&2
+    else
+        printf 'error: %s\n' "$*" >&2
+    fi
     exit 1
 }
 
@@ -102,10 +144,48 @@ sha256() {
     fi
 }
 
+# Whether there is a terminal to ask at. Piped into sh, this script's own
+# input is the script, so the questions are asked at the terminal itself.
+at_terminal() {
+    [ -z "${CI:-}" ] && [ -t 1 ] && (: < /dev/tty) 2> /dev/null
+}
+
+# What your first app needs, after Highlevel itself: `highlevel setup` shows
+# which tools are here and installs the ones that are missing, asking y/n
+# before each. Sets `setup` to what it did: asked, yes, failed, or nothing.
+prerequisites() {
+    setup=
+    [ "$mode" != no ] || return 0
+    # A release before 0.3.0 has no `highlevel setup`: its console's Setup installs the tools.
+    "$dir/highlevel" setup --help > /dev/null 2>&1 || return 0
+    set --
+    [ -z "$stack" ] || set -- "$@" --stack "$stack"
+    [ -z "$agent" ] || set -- "$@" --agent "$agent"
+    if [ "$mode" = yes ]; then
+        say ""
+        if "$dir/highlevel" setup --yes "$@"; then
+            setup=yes
+        else
+            setup=failed
+        fi
+    elif at_terminal; then
+        say ""
+        # Ctrl-C ends the questions, not this script: what was installed stays, and the lines after still say what is next.
+        trap : INT
+        "$dir/highlevel" setup "$@" < /dev/tty || true
+        trap 'exit 130' INT TERM
+        setup=asked
+    fi
+}
+
 main() {
     releases=${HIGHLEVEL_RELEASES:-https://github.com/hlorg/highlevel/releases}
     version=${HIGHLEVEL_VERSION:-}
     dir=${HIGHLEVEL_INSTALL_DIR:-}
+    stack=${HIGHLEVEL_STACK:-}
+    agent=${HIGHLEVEL_AGENT:-}
+    mode=${HIGHLEVEL_SETUP:-ask}
+    alone=
 
     while [ $# -gt 0 ]; do
         case $1 in
@@ -127,16 +207,56 @@ main() {
                 dir=${1#*=}
                 shift
                 ;;
+            --stack)
+                [ $# -ge 2 ] || fail "--stack takes a kind of app: php, go or rust."
+                stack=$2
+                shift 2
+                ;;
+            --stack=*)
+                stack=${1#*=}
+                shift
+                ;;
+            --agent)
+                [ $# -ge 2 ] || fail "--agent takes an agent: claude, opencode, grok or none."
+                agent=$2
+                shift 2
+                ;;
+            --agent=*)
+                agent=${1#*=}
+                shift
+                ;;
+            -y | --yes)
+                mode=yes
+                shift
+                ;;
+            --no-setup)
+                alone=yes
+                shift
+                ;;
             -h | --help)
                 usage
                 exit 0
                 ;;
             *)
-                fail "$1 is not an option of this script. It takes --version <tag> and --dir <folder>."
+                fail "$1 is not an option of this script. It takes --version <tag>, --dir <folder>, --stack <kind>, --agent <agent>, --yes and --no-setup."
                 ;;
         esac
     done
 
+    case $mode in
+        ask | yes | no) ;;
+        *) fail "HIGHLEVEL_SETUP is ask, yes or no, not $mode." ;;
+    esac
+    # --no-setup holds wherever it is given: beside it, --yes installs nothing more.
+    [ -z "$alone" ] || mode=no
+    case $stack in
+        "" | php | go | rust) ;;
+        *) fail "--stack is php, go or rust, not $stack." ;;
+    esac
+    case $agent in
+        "" | claude | opencode | grok | none) ;;
+        *) fail "--agent is claude, opencode, grok or none, not $agent." ;;
+    esac
     if [ -z "$dir" ]; then
         [ -n "${HOME:-}" ] || fail "HOME is not set: choose a folder with --dir."
         dir=$HOME/.local/bin
@@ -161,7 +281,7 @@ main() {
     trap 'rm -rf "$tmp"' EXIT
     trap 'exit 130' INT TERM
 
-    say "Downloading Highlevel $version for $target."
+    say "${dim}Downloading Highlevel $version for $target.${plain}"
     fetch "$download/$name.tar.gz" "$tmp/$name.tar.gz" ||
         fail "could not download $download/$name.tar.gz. Is $version a release of Highlevel? They are listed at $releases."
     fetch "$download/$name.tar.gz.sha256" "$tmp/$name.tar.gz.sha256" ||
@@ -187,24 +307,39 @@ main() {
 
     installed=$("$dir/highlevel" --version 2> /dev/null) || fail "$dir/highlevel was installed but does not run on this computer."
     if [ -n "$before" ] && [ "$before" != "$installed" ]; then
-        say "Installed $installed in $dir, in place of $before."
+        say "${done_mark}Installed ${bold}$installed${plain} in $dir, in place of $before."
     else
-        say "Installed $installed in $dir."
+        say "${done_mark}Installed ${bold}$installed${plain} in $dir."
     fi
+
+    prerequisites
 
     case ":${PATH:-}:" in
         *":$dir:"*)
-            say "Next: highlevel dev    (opens the console in your browser, to set up your stack and make your first project)"
+            case $setup in
+                # `highlevel setup` has said what is next.
+                asked | yes) ;;
+                failed) ;;
+                *)
+                    say "${bold}Next:${plain} ${cyan}highlevel dev${plain}    (opens the console in your browser, to set up your stack and make your first project)"
+                    say "${bold}Or:${plain} ${cyan}highlevel setup${plain}    (installs what your stack needs from the terminal, asking before each)"
+                    ;;
+            esac
             ;;
         *)
             say ""
             say "$dir is not on your PATH yet. Add this line to your shell's startup file (~/.profile, ~/.bashrc or ~/.zshrc), then open a new terminal:"
             say ""
-            say "  export PATH=\"$dir:\$PATH\""
+            say "  ${cyan}export PATH=\"$dir:\$PATH\"${plain}"
             say ""
-            say "Then: highlevel dev"
+            case $setup in
+                asked | yes | failed) say "${bold}Then:${plain} ${cyan}highlevel dev${plain}" ;;
+                *) say "${bold}Then:${plain} ${cyan}highlevel dev${plain}, or ${cyan}highlevel setup${plain} to install what your stack needs from the terminal" ;;
+            esac
             ;;
     esac
+    # Asked to install without asking, and something is still missing: say so to what ran this.
+    [ "$setup" != failed ] || exit 1
 }
 
 # Everything runs from here, so that a download cut short runs nothing.

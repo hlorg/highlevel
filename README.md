@@ -36,6 +36,12 @@ curl -fsSL https://raw.githubusercontent.com/hlorg/highlevel/main/install.sh | s
 
 In PowerShell, the same are `-Version` and `-Dir`, as the top of [install.ps1](install.ps1) shows. Both scripts are short: read [install.sh](install.sh) and [install.ps1](install.ps1) first if you like.
 
+**What your first app needs.** At a terminal, the script then goes on to [`highlevel setup`](docs/start.md#setup): it asks which kind of app you will make (PHP, Go or Rust), shows which of that kind's tools are here (PHP and Composer, Node.js, pnpm, the Laravel CLI, Go, Rust), and asks `y/n` before installing each one that is missing, with the tool's own installer. Nothing but Highlevel is installed without a yes. `--no-setup` leaves this step out, `--yes` answers yes to each, and `--stack go` names the kind of app (`-NoSetup`, `-Yes` and `-Stack` in PowerShell); in a pipeline or CI, where there is nobody to ask, nothing is asked and nothing more is installed. `highlevel setup` runs the step again at any time.
+
+```
+curl -fsSL https://raw.githubusercontent.com/hlorg/highlevel/main/install.sh | sh -s -- --stack go
+```
+
 **By hand.** Each release on GitHub carries Highlevel for Linux (x86_64 and arm64, linked statically, so it runs on any distribution), macOS (Intel and Apple silicon) and Windows, each archive with its SHA-256 sum. Download the archive for your system from the [Releases page](https://github.com/hlorg/highlevel/releases), check it, and put `highlevel` on your `PATH`:
 
 ```
@@ -69,11 +75,11 @@ Each app is generated in one language at a time, on that language's [shadcn Lara
 | Go | Laravel for Go (`go.laravel.com`), on go-react | Go 1.21 or later, which fetches the Go each app asks for; Node.js; and the [Laravel CLI](https://laravel.com/docs/installation) for `highlevel new` |
 | Rust | Laravel for Rust (`laravel-rust`), on rust-react | Rust through rustup, which installs the 1.99 that the app's `rust-toolchain.toml` pins; a C compiler; Node.js; and the Laravel CLI for `highlevel new` |
 
-These are needed only to make and run the app: the entries, the console and dry runs need Highlevel alone. The console's Setup checks them and installs what is missing; `highlevel doctor` checks them too, with the exact command or line for each. See [the same app in Go or Rust](docs/go-and-rust.md).
+These are needed only to make and run the app: the entries, the console and dry runs need Highlevel alone. The console's Setup checks them and installs what is missing, and [`highlevel setup`](docs/start.md#setup) does the same from the terminal, asking before each; `highlevel doctor` checks them too, with the exact command or line for each. See [the same app in Go or Rust](docs/go-and-rust.md).
 
 ## Where to start
 
-Start with `highlevel dev`. Outside a project it opens the console's work directory, where your stack's tools are installed and projects are made; in a project it runs the app with the console beside it. From the terminal instead, `highlevel new <name>` makes an app in a new folder, and `highlevel init` writes the entries alone, with no app around them yet, which `highlevel new` in the same folder later makes the app around. In an app made from a starter kit, `highlevel init` adds Highlevel to it. Then change the entries, and run `highlevel plan` and `highlevel apply`. `highlevel doctor` says what the app still needs. (`highlevel` alone says where to start, and `highlevel --help` lists every command.)
+Start with `highlevel dev`. Outside a project it opens the console's work directory, where your stack's tools are installed and projects are made; in a project it runs the app with the console beside it. From the terminal instead, `highlevel setup` installs what your stack needs, asking before each tool; `highlevel new <name>` makes an app in a new folder, and `highlevel init` writes the entries alone, with no app around them yet, which `highlevel new` in the same folder later makes the app around. In an app made from a starter kit, `highlevel init` adds Highlevel to it. Then change the entries, and run `highlevel plan` and `highlevel apply`. `highlevel doctor` says what the app still needs. (`highlevel` alone says where to start, and `highlevel --help` lists every command.)
 
 - [Tutorial](docs/tutorial.md): a shop in ten minutes, from the first model to a tested action. A test runs it as written.
 - [The command line](docs/cli.md): every command, one line each, linked to its page.
