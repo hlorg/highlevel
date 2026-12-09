@@ -65,7 +65,7 @@ Then run `php artisan test --filter=HighlevelTest`. While `phpunit.xml` keeps th
 
 ## Conformance
 
-`highlevel conform --lang php|go|rust` plays every dry run of an app against that app running, over HTTP, and holds each answer, write, mail, job and event to it. Run it in an app generated from `examples/shop/highlevel/` (with its native functions copied in for Rust): every case must pass in all three languages. See [conformance](docs/conformance.md) and [the conformance hosts](docs/conformance-hosts.md).
+`highlevel conform --lang php|go|rust` plays every dry run of an app against that app running, over HTTP, and holds each answer, write, mail, job and event to it. Run it in an app generated from `examples/shop/highlevel/` (with its native functions copied in for Rust): every case must pass in all three languages. `tests/modules/run.sh php|go|rust` makes one, with every module added too, from a checkout of the starter kits named by `HIGHLEVEL_KITS`, and runs it. See [conformance](docs/conformance.md) and [the conformance hosts](docs/conformance-hosts.md).
 
 ## Continuous integration
 
@@ -74,6 +74,7 @@ Then run `php artisan test --filter=HighlevelTest`. While `phpunit.xml` keeps th
 - **Build and test**: `cargo build --all-targets` with warnings as errors, then `cargo test`;
 - **The console in a browser**: `tests/console/walk.js`, with Playwright's Chromium;
 - **A PHP app from `highlevel new`**: `new` run from nothing, with Composer, npm and the kit's own source from the network; `doctor` with nothing left to do; the app's tests; then the example's entries applied to it, its tests, and `conform --lang php`;
+- **Every module, in each language**: `tests/modules/run.sh` once for each of PHP, Go and Rust, side by side: the example with every module added, made from the language's starter kit, then `conform`, which plays each module's action tests too;
 - **End to end on each database**: `tests/e2e/run.sh` once for each of SQLite, PostgreSQL, MySQL and MariaDB, side by side, each with its database and Meilisearch in Docker.
 
 `.github/workflows/install.yml` runs when the install scripts change: on Linux (x86_64 and arm64), macOS and Windows, `install.sh` and `install.ps1` install this commit's binary, packaged as a release packages it (`.github/scripts/package.sh`), from a stand-in for the releases page (`tests/install/releases.py`). It plays the latest release and one named, an install over an earlier one, `sh`, `bash`, `zsh`, PowerShell 7 and Windows PowerShell 5.1, and a sum that does not match and a release that is not there, which install nothing. `.github/workflows/release-install.yml` installs a published release from the releases page itself, with each script on each system: after each release, and with the latest release whenever the install scripts change.
