@@ -518,6 +518,12 @@ impl PageInfo {
         self.view == "custom"
     }
 
+    /// Anyone may open it, signed in or not: it is served outside the
+    /// signed-in pages, in a layout of its own.
+    pub fn is_public(&self) -> bool {
+        self.allow.contains(&Allow::Public)
+    }
+
     /// The model whose record a record's page shows.
     pub fn record(&self) -> Option<&str> {
         (self.view == "record").then_some(self.model.as_deref()).flatten()
@@ -936,6 +942,8 @@ struct Ctx<'a> {
     /// The icon its header shows: its model's, on a model's page; a custom
     /// page's own.
     icon: Option<String>,
+    /// Anyone may open the page: it only shows, so nothing on it acts on a record.
+    public: bool,
     ids: Vec<String>,
 }
 
@@ -1118,6 +1126,7 @@ fn normalize(ctx: &mut Ctx, given: &Value) -> Option<Value> {
         put(&mut out, "span", json!(span.clamp(1, 4)));
     }
     let model = ctx.model_of(b);
+    let unseen = ctx.public && component(&kind).is_some_and(|c| c.server) && model.as_deref().is_some_and(|m| !anyone_lists(app, m));
     match kind.as_str() {
         "header" => {
             put(&mut out, "title", b.get("title").cloned().unwrap_or_else(|| json!(ctx.title)));
@@ -1286,7 +1295,7 @@ fn normalize(ctx: &mut Ctx, given: &Value) -> Option<Value> {
             put(&mut out, "sort", b.get("sort").cloned().unwrap_or_else(|| json!("-updated_at")));
             put(&mut out, "limit", json!(number(b, "limit", 20, 1, 100)));
             let takes = request_fields(app, &model, "update").iter().any(|f| f.name == group);
-            put(&mut out, "movable", json!(b.get("movable").and_then(Value::as_bool).unwrap_or(true) && takes));
+            put(&mut out, "movable", json!(b.get("movable").and_then(Value::as_bool).unwrap_or(true) && takes && !ctx.public));
             put(&mut out, "link", link_of(ctx, b, &model));
             put(&mut out, "poll", poll_of(b));
             copy(&mut out, b, &["where"]);
@@ -1337,7 +1346,16 @@ fn normalize(ctx: &mut Ctx, given: &Value) -> Option<Value> {
     if component(&kind).is_some_and(|c| c.props.iter().any(|p| p.name == "icon")) {
         copy(&mut out, b, &["icon"]);
     }
+    // On a page open to anyone, a block of records a visitor may not list is left out for them.
+    if unseen {
+        put(&mut out, "guest", json!(false));
+    }
     Some(Value::Object(out))
+}
+
+/// Whether a visitor, nobody signed in, may list a model: its policy says `public`.
+pub fn anyone_lists(app: &AppManifest, model: &str) -> bool {
+    app.policies.iter().find(|p| p.entity == model).and_then(|p| p.rules.get("list")).is_some_and(|rule| rule.iter().any(|allow| matches!(allow, Allow::Public)))
 }
 
 /// How a column shows a field of a kind when it does not say.
@@ -1595,8 +1613,8 @@ fn table(ctx: &Ctx, b: &Map<String, Value>, model: &str, out: &mut Map<String, V
     // What can be done to a row, and to many at once.
     let available = row_actions(app, model);
     let all: Vec<String> = available.iter().filter_map(|a| a["key"].as_str().map(str::to_string)).collect();
-    let row = picked(b.get("actions"), &all);
-    let bulk = picked(b.get("bulk").or_else(|| b.get("actions")), &all);
+    // A page open to anyone only shows: its rows are not acted on.
+    let (row, bulk) = if ctx.public { (Vec::new(), Vec::new()) } else { (picked(b.get("actions"), &all), picked(b.get("bulk").or_else(|| b.get("actions")), &all)) };
     let mut actions: Vec<Value> = available
         .into_iter()
         .filter_map(|mut a| {
@@ -1654,7 +1672,8 @@ fn table(ctx: &Ctx, b: &Map<String, Value>, model: &str, out: &mut Map<String, V
     };
     put(out, "export", export);
     put(out, "link", link_of(ctx, b, model));
-    put(out, "create", json!(controller_of(app, model).is_some_and(|c| has(c, "create"))));
+    // A page open to anyone only shows: the way to a new record is on the signed-in pages.
+    put(out, "create", json!(!ctx.public && controller_of(app, model).is_some_and(|c| has(c, "create"))));
     copy(out, b, &["where"]);
 
     // A table of what belongs to the page's record is managed where it is:
@@ -1846,8 +1865,8 @@ fn view_path(c: &ControllerInfo, view: &str) -> String {
     }
 }
 
-fn build_page(app: &AppManifest, name: &str, title: String, view: &str, model: Option<&str>, icon: Option<String>, written: &[Value]) -> Vec<Value> {
-    let mut ctx = Ctx { app, page: name, view, model, title, icon, ids: Vec::new() };
+fn build_page(app: &AppManifest, name: &str, title: String, view: &str, model: Option<&str>, icon: Option<String>, public: bool, written: &[Value]) -> Vec<Value> {
+    let mut ctx = Ctx { app, page: name, view, model, title, icon, public, ids: Vec::new() };
     written.iter().filter_map(|b| normalize(&mut ctx, b)).collect()
 }
 
@@ -1870,7 +1889,7 @@ pub fn build(source: &Source, app: &AppManifest) -> Vec<PageInfo> {
             let icon = if view == "list" { Some(decl.and_then(|d| d.icon.clone()).unwrap_or_else(|| ui.model_icon(&c.entity))) } else { None };
             let header = icon.clone().unwrap_or_else(|| ui.model_icon(&c.entity));
             pages.push(PageInfo {
-                blocks: build_page(app, &name, title.clone(), view, Some(&c.entity), Some(header), &blocks),
+                blocks: build_page(app, &name, title.clone(), view, Some(&c.entity), Some(header), false, &blocks),
                 name,
                 title,
                 view: view.to_string(),
@@ -1901,7 +1920,7 @@ pub fn build(source: &Source, app: &AppManifest) -> Vec<PageInfo> {
         // Its icon heads it, the one it has in the navigation, as a model's heads the model's pages.
         let icon = d.icon.clone().unwrap_or_else(|| crate::icons::PAGE.into());
         pages.push(PageInfo {
-            blocks: build_page(app, name, title.clone(), "custom", None, Some(icon.clone()), &d.blocks),
+            blocks: build_page(app, name, title.clone(), "custom", None, Some(icon.clone()), allow.contains(&Allow::Public), &d.blocks),
             name: name.clone(),
             title,
             view: "custom".into(),
